@@ -26,6 +26,7 @@ pipi
 | `/phone on`, `pipi --phone` | The phone app (GitHub issue chats, setup in `~/.minh-mobile`). |
 | `/llamaserver` | Local llama.cpp: installed, started on port 9931 and updated once a day. pi's own `/llama` picks and downloads models. |
 | `/update` | `git pull`, `bun install` when dependencies changed, rebuild. Restart pipi afterwards. |
+| `/update pi` | Merge pi's newest release into pipi: asks first, stops on a conflict and lists the files, refreshes the model list, rebuilds, then offers to push. |
 | Themes | `claude-dark` and `claude-light` in `/settings`. |
 | `/commandstats` | How often you used each / command, and which you never used (`~/.pipi/command-usage.json`). |
 | Sorted lists | `/settings` entries and the `/` command list are in alphabetical order. |
