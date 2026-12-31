@@ -35,7 +35,7 @@ pipi's own state is in `~/.pipi` (chat pins, raw web logs, runbatch log, workers
 
 ## pi files pipi changes
 
-Check these when merging pi updates: `src/extensions/index.ts` (registers pipi), `src/modes/interactive/interactive-mode.ts` (/login choice, command usage, sorted / list), `src/modes/interactive/components/settings-selector.ts` (sorted settings), `.husky/pre-commit` (no npm).
+Check these when merging pi updates: `src/extensions/index.ts` (registers pipi), `src/modes/interactive/interactive-mode.ts` (/login choice, command usage, sorted / list), `src/modes/interactive/components/settings-selector.ts` (sorted settings), `.husky/pre-commit` (no npm), `packages/coding-agent/tsconfig.build.json` (test files left out of the build).
 
 ## Build (no npm)
 
@@ -46,6 +46,15 @@ node scripts/pipi-build.mjs build packages/coding-agent   # pipi's code only (~1
 ```
 
 `scripts/pipi-build.mjs` runs the `package.json` scripts with their nested `npm run` calls expanded, so npm is never used. `bunfig.toml` sets bun's hoisted linker, because pi's code expects npm's `node_modules` layout. The pre-commit hook runs `node scripts/check.mjs`; set `PI_ALLOW_LOCKFILE_CHANGE=1` when a commit deliberately changes a lockfile.
+
+## Tests
+
+```powershell
+node scripts/pipi-test.mjs              # all of pipi's tests (~500, ~15 s)
+node scripts/pipi-test.mjs tool-parser  # only tests whose path contains this
+```
+
+The tests come from clinemin. Always run them through this script: it points the home folder at a temporary one, because some tests write state files that would otherwise change `~/.pipi` and `~/.cline`.
 
 ## Keeping it light
 

@@ -12,6 +12,7 @@ const PATCHED_FILES = [
 	"packages/coding-agent/src/modes/interactive/interactive-mode.ts",
 	"packages/coding-agent/src/modes/interactive/components/settings-selector.ts",
 	".husky/pre-commit",
+	"packages/coding-agent/tsconfig.build.json",
 	// pipi added jsonrepair and @ai-sdk/provider; pi changes these lockfiles in most releases.
 	"package-lock.json",
 	"packages/coding-agent/package.json",
