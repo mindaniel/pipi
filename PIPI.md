@@ -18,7 +18,7 @@ pipi
 | PowerShell and patch tools for web chats | Automatic: on a web model the session runs with `powershell` and `apply_patch` only. |
 | `/findchat` | Reopen a saved web chat and pin this session to it. |
 | `/paste` | Use a reply copied from the browser when the capture lost it. |
-| `/login [provider]` | Open a site's sign-in page in pipi's browser. |
+| `/login` | On a web-chat model it asks first: sign in to the website in pipi's browser, or pi's normal API/account login. `/loginweb [provider]` opens a site's sign-in page directly. |
 | `/profile` | Switch, add, rename or delete browser profiles (one set of logins each). |
 | `/note`, `/temporary` | The note sent after tool results; temporary (incognito) chats. |
 | `/runbatch` | `/runbatch <prompt file> <folder or files>`; also `prompt`, `add`, `go`, `stop`, `clear`, `fresh N`, `profiles a,b`, `status`. `pipi --runbatch "<prompt> <folder>"` starts one at launch. Replies are saved as `<batch>_reply.txt`. |

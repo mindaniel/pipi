@@ -138,6 +138,8 @@ import { hasTrustRequiringProjectResources, ProjectTrustStore } from "../../core
 import { getUsageCostBreakdown } from "../../core/usage-totals.ts";
 import { getBranchSelection } from "../../core/virtual-models.ts";
 import { addMcpServerConfig } from "../../extensions/mcp/config.ts";
+// pipi: /login on a web-chat model asks whether to sign in to the site in the browser.
+import { pipiLoginChoice } from "../../extensions/pipi/login-choice.ts";
 import { getChangelogPath, getNewEntries, normalizeChangelogLinks, parseChangelog } from "../../utils/changelog.ts";
 import { copyToClipboard, readClipboardFilePaths, readClipboardText } from "../../utils/clipboard.ts";
 import { extensionForImageMimeType, readClipboardImage } from "../../utils/clipboard-image.ts";
@@ -3545,7 +3547,13 @@ export class InteractiveMode {
 			if (text === "/login" || text.startsWith("/login ")) {
 				const providerRef = text.startsWith("/login ") ? text.slice(7).trim() : undefined;
 				this.editor.setText("");
-				await this.handleLoginCommand(providerRef);
+				const handledByPipi = await pipiLoginChoice(
+					providerRef,
+					this.session.model?.provider,
+					(title, options) => this.showExtensionSelector(title, options),
+					(message) => this.showExtensionNotify(message, "info"),
+				);
+				if (!handledByPipi) await this.handleLoginCommand(providerRef);
 				return;
 			}
 			if (text === "/logout") {

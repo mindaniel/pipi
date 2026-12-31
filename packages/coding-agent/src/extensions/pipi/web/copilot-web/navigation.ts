@@ -116,7 +116,7 @@ export async function waitForComposerReady(
 			hintLogged = true;
 			logger?.log(
 				"Copilot Web: waiting for the copilot.com page to finish loading " +
-					`(up to ${Math.round(config.loginTimeoutMs / 1000)}s). If the Chrome window shows a login page, log in now (no window? run /login).`,
+					`(up to ${Math.round(config.loginTimeoutMs / 1000)}s). If the Chrome window shows a login page, log in now (no window? run /loginweb).`,
 				{ severity: "info", providerId: "copilot-web" },
 			);
 		}

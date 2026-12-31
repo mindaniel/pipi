@@ -1,4 +1,4 @@
-// pipi's web-chat slash commands: /findchat, /paste, /login, /profile, /note, /temporary.
+// pipi's web-chat slash commands: /findchat, /paste, /loginweb, /profile, /note, /temporary.
 
 import type { ExtensionAPI, ExtensionCommandContext } from "../../../core/extensions/types.ts";
 import { bindChatKey } from "./tool-pipeline/chat-target.ts";
@@ -85,7 +85,7 @@ export function registerWebCommands(pi: ExtensionAPI): void {
 		},
 	});
 
-	pi.registerCommand("login", {
+	pi.registerCommand("loginweb", {
 		description: "Open a web provider's sign-in page in pipi's browser (default: the current model's provider)",
 		handler: async (args, ctx) => {
 			const providers = Object.keys(REGISTRIES);
@@ -160,7 +160,7 @@ async function manageProfiles(ctx: ExtensionCommandContext): Promise<void> {
 		if (!name?.trim()) return;
 		const created = profiles.createBrowserProfile(name);
 		profiles.setActiveBrowserProfile(created.name);
-		ctx.ui.notify(`Created and switched to "${created.name}". Use /login to sign in to each site.`, "info");
+		ctx.ui.notify(`Created and switched to "${created.name}". Use /loginweb to sign in to each site.`, "info");
 		return;
 	}
 	if (picked === RENAME_PROFILE || picked === DELETE_PROFILE) {
