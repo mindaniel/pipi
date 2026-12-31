@@ -59,7 +59,7 @@ export async function waitForComposerReady(
 			hintLogged = true;
 			logger?.log(
 				"Qwen Web: waiting for the chat.qwen.ai page to finish loading " +
-					`(up to ${Math.round(config.loginTimeoutMs / 1000)}s). If the Chrome window shows a login page, log in now (no window? run /loginweb).`,
+					`(up to ${Math.round(config.loginTimeoutMs / 1000)}s). If the Chrome window shows a login page, log in now (no window? run /login).`,
 				{ severity: "info", providerId: "qwen-web" },
 			);
 		}
