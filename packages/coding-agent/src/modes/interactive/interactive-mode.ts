@@ -139,6 +139,7 @@ import { getUsageCostBreakdown } from "../../core/usage-totals.ts";
 import { getBranchSelection } from "../../core/virtual-models.ts";
 import { addMcpServerConfig } from "../../extensions/mcp/config.ts";
 // pipi: /login on a web-chat model asks whether to sign in to the site in the browser.
+import { recordCommandUse } from "../../extensions/pipi/command-usage.ts";
 import { pipiLoginChoice } from "../../extensions/pipi/login-choice.ts";
 import { getChangelogPath, getNewEntries, normalizeChangelogLinks, parseChangelog } from "../../utils/changelog.ts";
 import { copyToClipboard, readClipboardFilePaths, readClipboardText } from "../../utils/clipboard.ts";
@@ -968,7 +969,10 @@ export class InteractiveMode {
 		}
 
 		return new CombinedAutocompleteProvider(
-			[...slashCommands, ...templateCommands, ...extensionCommands, ...skillCommandList],
+			// pipi: every / command in alphabetical order.
+			[...slashCommands, ...templateCommands, ...extensionCommands, ...skillCommandList].sort((a, b) =>
+				a.name.localeCompare(b.name),
+			),
 			this.sessionManager.getCwd(),
 			this.fdPath,
 		);
@@ -3454,6 +3458,7 @@ export class InteractiveMode {
 		this.defaultEditor.onSubmit = async (text: string) => {
 			text = text.trim();
 			if (!text) return;
+			if (text.startsWith("/")) recordCommandUse(text);
 
 			// Handle commands
 			if (text === "/settings") {

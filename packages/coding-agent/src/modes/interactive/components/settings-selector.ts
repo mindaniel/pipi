@@ -920,6 +920,9 @@ export class SettingsSelectorComponent extends Container {
 			values: ["true", "false"],
 		});
 
+		// pipi: settings in alphabetical order.
+		items.sort((a, b) => a.label.localeCompare(b.label));
+
 		// Add borders
 		this.addChild(new DynamicBorder());
 

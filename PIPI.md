@@ -27,8 +27,14 @@ pipi
 | `/llamaserver` | Local llama.cpp: installed, started on port 9931 and updated once a day. pi's own `/llama` picks and downloads models. |
 | `/update` | `git pull`, `bun install` when dependencies changed, rebuild. Restart pipi afterwards. |
 | Themes | `claude-dark` and `claude-light` in `/settings`. |
+| `/commandstats` | How often you used each / command, and which you never used (`~/.pipi/command-usage.json`). |
+| Sorted lists | `/settings` entries and the `/` command list are in alphabetical order. |
 
-pipi's own state is in `~/.pipi` (chat pins, raw web logs, runbatch log, workers, phone progress). Its themes are written to pi's theme folder, `~/.pi/agent/themes`.
+pipi's own state is in `~/.pipi` (chat pins, raw web logs, runbatch log, workers, phone progress, command usage). Its themes are written to pi's theme folder, `~/.pi/agent/themes`.
+
+## pi files pipi changes
+
+Check these when merging pi updates: `src/extensions/index.ts` (registers pipi), `src/modes/interactive/interactive-mode.ts` (/login choice, command usage, sorted / list), `src/modes/interactive/components/settings-selector.ts` (sorted settings), `.husky/pre-commit` (no npm).
 
 ## Build (no npm)
 
