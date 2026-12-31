@@ -1,9 +1,10 @@
 // pipi's Claude-desktop-style themes: warm ivory and brown text with Claude's clay accent.
-// Written to ~/.pipi/themes on first use and offered to pi through resources_discover.
+// Written to pi's user theme folder (<agent dir>/themes) when pipi starts. That runs before pi loads the theme
+// named in settings, so /settings can pick claude-dark or claude-light and the choice survives restarts.
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import os from "node:os";
 import path from "node:path";
+import { getCustomThemesDir } from "../../config.ts";
 import type { ExtensionAPI } from "../../core/extensions/types.ts";
 
 const THEMES: Record<string, unknown> = {
@@ -175,17 +176,17 @@ const THEMES: Record<string, unknown> = {
 	},
 };
 
-const THEME_DIR = path.join(os.homedir(), ".pipi", "themes");
-
-/** Offers the claude-dark and claude-light themes (pick them in /settings). */
-export function registerThemes(pi: ExtensionAPI): void {
-	pi.on("resources_discover", async () => {
-		mkdirSync(THEME_DIR, { recursive: true });
+/** Writes claude-dark.json and claude-light.json to pi's user theme folder when missing or out of date. */
+export function registerThemes(_pi: ExtensionAPI): void {
+	const dir = getCustomThemesDir();
+	try {
+		mkdirSync(dir, { recursive: true });
 		for (const [name, theme] of Object.entries(THEMES)) {
-			const file = path.join(THEME_DIR, `${name}.json`);
+			const file = path.join(dir, `${name}.json`);
 			const text = `${JSON.stringify(theme, null, "\t")}\n`;
 			if (!existsSync(file) || readFileSync(file, "utf8") !== text) writeFileSync(file, text, "utf8");
 		}
-		return { themePaths: [THEME_DIR] };
-	});
+	} catch {
+		// A read-only agent folder just means the themes are not offered.
+	}
 }

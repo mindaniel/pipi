@@ -28,7 +28,7 @@ pipi
 | `/update` | `git pull`, `bun install` when dependencies changed, rebuild. Restart pipi afterwards. |
 | Themes | `claude-dark` and `claude-light` in `/settings`. |
 
-pipi's own state is in `~/.pipi` (chat pins, raw web logs, runbatch log, workers, phone progress, themes).
+pipi's own state is in `~/.pipi` (chat pins, raw web logs, runbatch log, workers, phone progress). Its themes are written to pi's theme folder, `~/.pi/agent/themes`.
 
 ## Build (no npm)
 
