@@ -1,0 +1,50 @@
+# pipi
+
+pipi is a fork of [pi](https://github.com/earendil-works/pi) (based on v1.12.0) that carries clinemin's features as one built-in extension. Everything pipi adds lives in `packages/coding-agent/src/extensions/pipi/`; the rest of the tree is upstream pi, so `git pull upstream` stays easy.
+
+## Run
+
+```powershell
+pipi
+```
+
+`C:\Users\quang\bin\pipi.cmd` runs the built bundle (`packages/coding-agent/dist/bundle/cli.js`). Pick a model with `/model`.
+
+## What pipi adds
+
+| Feature | How to use |
+|---|---|
+| Web-chat providers: DeepSeek, Qwen, Claude, ChatGPT, Gemini, Grok, Kimi, Copilot | `/model`, or `pipi --provider qwen-web --model qwen-fast`. Each drives the site in Chrome/Edge. Logins are clinemin's browser profiles in `~/.cline/<provider>`. |
+| PowerShell and patch tools for web chats | Automatic: on a web model the session runs with `powershell` and `apply_patch` only. |
+| `/findchat` | Reopen a saved web chat and pin this session to it. |
+| `/paste` | Use a reply copied from the browser when the capture lost it. |
+| `/login [provider]` | Open a site's sign-in page in pipi's browser. |
+| `/profile` | Switch, add, rename or delete browser profiles (one set of logins each). |
+| `/note`, `/temporary` | The note sent after tool results; temporary (incognito) chats. |
+| `/runbatch` | `/runbatch <prompt file> <folder or files>`; also `prompt`, `add`, `go`, `stop`, `clear`, `fresh N`, `profiles a,b`, `status`. `pipi --runbatch "<prompt> <folder>"` starts one at launch. Replies are saved as `<batch>_reply.txt`. |
+| `/manager on` | Manager mode: delegate to the workers in `~/.pipi/team.json` (falls back to `~/.cline/team.json`). Each worker is its own pipi process on its own provider. |
+| `/phone on`, `pipi --phone` | The phone app (GitHub issue chats, setup in `~/.minh-mobile`). |
+| `/telegram on`, `pipi --telegram` | Telegram bot remote control (`~/.pipi/telegram.json`, or clinemin's saved setup). |
+| `/llamaserver` | Local llama.cpp: installed, started on port 9931 and updated once a day. pi's own `/llama` picks and downloads models. |
+| `/update` | `git pull`, `bun install` when dependencies changed, rebuild. Restart pipi afterwards. |
+| Themes | `claude-dark` and `claude-light` in `/settings`. |
+
+pipi's own state is in `~/.pipi` (chat pins, raw web logs, runbatch log, workers, phone progress, themes).
+
+## Build (no npm)
+
+```powershell
+bun install
+node scripts/pipi-build.mjs              # all packages (~30 s)
+node scripts/pipi-build.mjs build packages/coding-agent   # pipi's code only (~10 s)
+```
+
+`scripts/pipi-build.mjs` runs the `package.json` scripts with their nested `npm run` calls expanded, so npm is never used. `bunfig.toml` sets bun's hoisted linker, because pi's code expects npm's `node_modules` layout. The pre-commit hook runs `node scripts/check.mjs`; set `PI_ALLOW_LOCKFILE_CHANGE=1` when a commit deliberately changes a lockfile.
+
+## Keeping it light
+
+Each web provider's code is imported on its first request (`web/providers.ts`), so startup does not grow with the number of providers. Nothing at startup downloads, launches a browser, or unseals a secret unless a feature is switched on.
+
+## Dropped from clinemin
+
+`/awake`, `/restart` (merged into `/update`), headless browser mode, and the Christmas tree. The hub daemon is replaced by pi's RPC mode.
