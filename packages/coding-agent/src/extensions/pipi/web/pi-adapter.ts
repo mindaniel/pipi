@@ -13,6 +13,7 @@ import {
 	type AssistantMessageEventStream,
 	collapseSystemMessages,
 	createAssistantMessageEventStream,
+	getCurrentSystemPrompt,
 	getCurrentTools,
 	type JsonObject,
 	type Message,
@@ -21,6 +22,7 @@ import {
 	type ToolCall,
 	type TranscriptContext,
 } from "@earendil-works/pi-ai";
+import { isManagerMode } from "./manager-state.ts";
 import { withWebPromptFolder } from "./shared.ts";
 import { runWithCliSession } from "./tool-pipeline/cli-session-scope.ts";
 import { getContinuationNote } from "./tool-pipeline/continuation-note.ts";
@@ -103,7 +105,11 @@ async function runTurn(
 			description: tool.description,
 			inputSchema: tool.parameters as LanguageModelV2FunctionTool["inputSchema"],
 		}));
-		const prompt = toWebPrompt(transcript.messages, withWebPromptFolder(source.systemPrompt, process.cwd()));
+		// A manager keeps the manager prompt /manager put in place; every other session gets the web prompt.
+		const systemPrompt = isManagerMode()
+			? getCurrentSystemPrompt(transcript.messages)
+			: withWebPromptFolder(source.systemPrompt, process.cwd());
+		const prompt = toWebPrompt(transcript.messages, systemPrompt);
 		// The session scope tells the chat routing (/findchat pins, chat names) which pi session this turn is.
 		const { stream: parts } = await runWithCliSession(options?.sessionId, () =>
 			webModel.doStream({ prompt, tools, abortSignal: options?.signal }),

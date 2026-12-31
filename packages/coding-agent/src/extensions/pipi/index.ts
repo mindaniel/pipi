@@ -6,9 +6,12 @@ import { registerThemes } from "./themes.ts";
 import { createApplyPatchTool } from "./tools/apply-patch-tool.ts";
 import { registerUpdateCommand } from "./update.ts";
 import { registerWebCommands } from "./web/commands.ts";
+import { registerPhone } from "./web/phone.ts";
 import { createWebStream } from "./web/pi-adapter.ts";
 import { WEB_PROVIDERS } from "./web/providers.ts";
 import { registerRunBatch } from "./web/runbatch.ts";
+import { registerTeam } from "./web/team.ts";
+import { registerTelegram } from "./web/telegram.ts";
 
 /** Tools a web chat gets: it writes ```powershell fences and patch blocks, nothing else. */
 const WEB_TOOLS = ["powershell", "apply_patch"];
@@ -23,6 +26,9 @@ export default function pipiExtension(pi: ExtensionAPI): void {
 	registerRunBatch(pi);
 	registerLlamaServer(pi);
 	registerThemes(pi);
+	registerTeam(pi);
+	registerPhone(pi);
+	registerTelegram(pi);
 
 	const webProviderIds = new Set<string>();
 	for (const provider of WEB_PROVIDERS) {
