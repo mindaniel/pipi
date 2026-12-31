@@ -22,6 +22,7 @@ import {
 	type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import { withWebPromptFolder } from "./shared.ts";
+import { runWithCliSession } from "./tool-pipeline/cli-session-scope.ts";
 import { getContinuationNote } from "./tool-pipeline/continuation-note.ts";
 
 /** How one web provider plugs into the adapter. */
@@ -39,28 +40,38 @@ export interface WebModelSource {
 const CLINE_TO_PI_TOOL: Record<string, string> = { run_commands: "powershell" };
 const PI_TO_CLINE_TOOL: Record<string, string> = { powershell: "run_commands" };
 
-/** A pi `streamSimple` implementation backed by a clinemin web model. */
-export function createWebStream(source: WebModelSource) {
+/** Loads a provider's code on its first request, so unused providers cost nothing at startup. */
+export type WebModelLoader = () => Promise<WebModelSource>;
+
+type ModelLookup = (modelId: string) => Promise<{ webModel: LanguageModelV2; source: WebModelSource }>;
+
+/** A pi `streamSimple` implementation backed by a clinemin web model, loaded on first use. */
+export function createWebStream(load: WebModelLoader) {
+	let loading: Promise<WebModelSource> | undefined;
 	const models = new Map<string, LanguageModelV2>();
+	const modelFor: ModelLookup = async (modelId) => {
+		loading ??= load();
+		const source = await loading;
+		let webModel = models.get(modelId);
+		if (!webModel) {
+			webModel = source.create(modelId);
+			models.set(modelId, webModel);
+		}
+		return { webModel, source };
+	};
 	return (
 		model: Model<Api>,
 		context: TranscriptContext,
 		options?: SimpleStreamOptions,
 	): AssistantMessageEventStream => {
 		const stream = createAssistantMessageEventStream();
-		let webModel = models.get(model.id);
-		if (!webModel) {
-			webModel = source.create(model.id);
-			models.set(model.id, webModel);
-		}
-		void runTurn(webModel, source, model, context, options, stream);
+		void runTurn(modelFor, model, context, options, stream);
 		return stream;
 	};
 }
 
 async function runTurn(
-	webModel: LanguageModelV2,
-	source: WebModelSource,
+	modelFor: ModelLookup,
 	model: Model<Api>,
 	context: TranscriptContext,
 	options: SimpleStreamOptions | undefined,
@@ -84,6 +95,7 @@ async function runTurn(
 		timestamp: Date.now(),
 	};
 	try {
+		const { webModel, source } = await modelFor(model.id);
 		const transcript = collapseSystemMessages(context);
 		const tools: LanguageModelV2FunctionTool[] = getCurrentTools(transcript.messages).map((tool) => ({
 			type: "function",
@@ -92,7 +104,10 @@ async function runTurn(
 			inputSchema: tool.parameters as LanguageModelV2FunctionTool["inputSchema"],
 		}));
 		const prompt = toWebPrompt(transcript.messages, withWebPromptFolder(source.systemPrompt, process.cwd()));
-		const { stream: parts } = await webModel.doStream({ prompt, tools, abortSignal: options?.signal });
+		// The session scope tells the chat routing (/findchat pins, chat names) which pi session this turn is.
+		const { stream: parts } = await runWithCliSession(options?.sessionId, () =>
+			webModel.doStream({ prompt, tools, abortSignal: options?.signal }),
+		);
 		stream.push({ type: "start", partial: output });
 		const reader = parts.getReader();
 		for (;;) {

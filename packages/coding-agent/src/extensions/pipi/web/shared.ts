@@ -21,7 +21,11 @@ export type GatewayResolvedProviderConfig = {
 	fetch?: typeof fetch;
 	[key: string]: unknown;
 };
-export type GatewayProviderContext = { logger?: BasicLogger; [key: string]: unknown };
+export type GatewayProviderContext = {
+	logger?: BasicLogger;
+	model?: { contextWindow?: number };
+	[key: string]: unknown;
+};
 
 /** Per-role prompt overrides for web providers. */
 export interface WebProviderPrompts {
@@ -257,3 +261,13 @@ export function toRawChatMessages<M extends { role: string; content: unknown }>(
 	}
 	return out;
 }
+
+/** Tool a manager's `<handover>` block becomes (copied from clinemin's prompt/manager.ts). */
+export const MANAGER_HANDOVER_TOOL = "team_handover";
+
+/** What a manager writes when the whole team's job is done. */
+export const MANAGER_DONE_TOKEN = "TEAM DONE";
+
+/** Placeholder bodies of the manager prompt's worked examples; the parser refuses to run them. */
+export const MANAGER_EXAMPLE_BODY = "Your message here.";
+export const MANAGER_EXAMPLE_COMMAND = "Get-Content src/foo.ts -TotalCount 20";
