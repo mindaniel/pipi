@@ -23,7 +23,7 @@ pipi
 | `/note`, `/temporary` | The note sent after tool results; temporary (incognito) chats. |
 | `/runbatch` | `/runbatch <prompt file> <folder or files>`; also `prompt`, `add`, `go`, `stop`, `clear`, `fresh N`, `profiles a,b`, `status`. `pipi --runbatch "<prompt> <folder>"` starts one at launch. Replies are saved as `<batch>_reply.txt`. |
 | `/manager on` | Manager mode: delegate to the workers in `~/.pipi/team.json` (falls back to `~/.cline/team.json`). Each worker is its own pipi process on its own provider. |
-| `/phone on`, `pipi --phone` | The phone app (GitHub issue chats, setup in `~/.minh-mobile`). |
+| `/phone` | The phone app (https://mindaniel.github.io/minh-mobile/, chats in your GitHub repo). One box to start or stop the bridge, pick the model and folder for new phone chats, and show a QR code to open the app. `/phone on` / `/phone off` skip the box; `pipi --phone` starts it at launch. |
 | `/llamaserver` | Local llama.cpp: installed, started on port 9931 and updated once a day. pi's own `/llama` picks and downloads models. |
 | `/update` | `git pull`, `bun install` when dependencies changed, rebuild. Restart pipi afterwards. |
 | `/update pi` | Merge pi's newest release into pipi: asks first, stops on a conflict and lists the files, refreshes the model list, rebuilds, then offers to push. |

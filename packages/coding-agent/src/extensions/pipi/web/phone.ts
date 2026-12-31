@@ -72,6 +72,56 @@ interface Comment {
 const MARKER = /^<!-- minh (\{.*?\}) -->\r?\n?/;
 const OPTIONS = /^<!-- minh-options (\{.*?\}) -->\r?\n?/;
 
+/** Choices made in the /phone box; they win over clinemin's ~/.minh-mobile/config.json. */
+interface PhoneSettings {
+	provider?: string;
+	model?: string;
+	cwd?: string;
+	siteUrl?: string;
+}
+
+const SETTINGS_FILE = path.join(os.homedir(), ".pipi", "phone-settings.json");
+
+function readSettings(): PhoneSettings {
+	try {
+		return JSON.parse(readFileSync(SETTINGS_FILE, "utf8")) as PhoneSettings;
+	} catch {
+		return {};
+	}
+}
+
+function saveSettings(settings: PhoneSettings): void {
+	mkdirSync(path.dirname(SETTINGS_FILE), { recursive: true });
+	writeFileSync(SETTINGS_FILE, `${JSON.stringify(settings, null, "\t")}\n`, "utf8");
+}
+
+/** The phone app's address: the saved one, else GitHub Pages of minh-mobile under the chat repo's owner. */
+function siteUrl(settings: PhoneSettings): string {
+	if (settings.siteUrl) return settings.siteUrl;
+	let owner = "";
+	try {
+		owner = (JSON.parse(readFileSync(CONFIG_FILE, "utf8")) as { repo?: string }).repo?.split("/")[0] ?? "";
+	} catch {
+		// No setup yet; the box says so when the bridge is started.
+	}
+	return owner ? `https://${owner}.github.io/minh-mobile/` : "";
+}
+
+const QR_WIDGET = "phone-qr";
+
+/** Shows a QR code of the phone app's address above the editor, dark squares on light whatever the theme. */
+async function showQr(ctx: ExtensionContext, url: string): Promise<void> {
+	if (!url) return;
+	// Loaded here: only /phone needs the QR encoder.
+	const { renderUnicodeCompact } = await import("uqr");
+	const { Text } = await import("@earendil-works/pi-tui");
+	ctx.ui.setWidget(QR_WIDGET, (_tui, theme) => {
+		// Block characters draw in the text colour: dark text (light theme) needs the code inverted.
+		const code = renderUnicodeCompact(url, { border: 2, invert: theme.appearance === "light" });
+		return new Text(`${code}\nScan to open the phone app: ${url}\n(/phone again hides this)`, 1, 0);
+	});
+}
+
 /** Registers /phone and --phone. */
 export function registerPhone(pi: ExtensionAPI): void {
 	let bridge: Bridge | undefined;
@@ -84,23 +134,71 @@ export function registerPhone(pi: ExtensionAPI): void {
 		bridge = undefined;
 	});
 	pi.registerCommand("phone", {
-		description: "Phone bridge: on, off or status (chats from the phone app through your private GitHub repo)",
+		description: "Phone app bridge: start or stop it, pick its model and folder, show the QR code",
 		handler: async (args, ctx) => {
+			ctx.ui.setWidget(QR_WIDGET, undefined);
 			const word = args.trim().toLowerCase();
-			if (word === "off") {
-				bridge?.stop();
-				bridge = undefined;
-				ctx.ui.notify("Phone bridge off.", "info");
+			if (word === "off" || word === "on") {
+				if (word === "off") {
+					bridge?.stop();
+					bridge = undefined;
+					ctx.ui.notify("Phone bridge off.", "info");
+				} else if (!bridge) {
+					bridge = startBridge(ctx);
+					if (bridge) await showQr(ctx, siteUrl(readSettings()));
+				}
 				return;
 			}
-			if (word === "on" && !bridge) {
-				bridge = startBridge(ctx);
-				return;
+			for (;;) {
+				const settings = readSettings();
+				const url = siteUrl(settings);
+				const START = "Start the bridge";
+				const STOP = "Stop the bridge";
+				const model = `Model for new phone chats: ${settings.provider ? `${settings.provider}/${settings.model ?? ""}` : "this session's model"}`;
+				const folder = `Folder for new phone chats: ${settings.cwd ?? "the one from the phone setup"}`;
+				const qr = `Show the QR code (${url || "no address yet"})`;
+				const address = "Change the phone app address";
+				const picked = await ctx.ui.select(
+					`Phone bridge: ${bridge ? `on, watching ${bridge.config.repo}` : "off"}`,
+					[bridge ? STOP : START, model, folder, qr, address],
+				);
+				if (picked === undefined) return;
+				if (picked === START) {
+					bridge = startBridge(ctx);
+					if (bridge) await showQr(ctx, url);
+					return;
+				}
+				if (picked === STOP) {
+					bridge?.stop();
+					bridge = undefined;
+					ctx.ui.notify("Phone bridge off.", "info");
+					return;
+				}
+				if (picked === qr) {
+					await showQr(ctx, url);
+					return;
+				}
+				if (picked === model) {
+					const CURRENT = "Use this session's model";
+					const choices = ctx.modelRegistry.getAvailable().map((m) => `${m.provider}/${m.id}`);
+					const choice = await ctx.ui.select("Model for new phone chats", [CURRENT, ...choices]);
+					if (choice === CURRENT) saveSettings({ ...settings, provider: undefined, model: undefined });
+					else if (choice) {
+						const slash = choice.indexOf("/");
+						saveSettings({ ...settings, provider: choice.slice(0, slash), model: choice.slice(slash + 1) });
+					}
+					continue;
+				}
+				if (picked === folder) {
+					const value = await ctx.ui.input("Folder for new phone chats", settings.cwd ?? ctx.cwd);
+					if (value !== undefined) saveSettings({ ...settings, cwd: value.trim() || undefined });
+					continue;
+				}
+				if (picked === address) {
+					const value = await ctx.ui.input("Phone app address", url);
+					if (value !== undefined) saveSettings({ ...settings, siteUrl: value.trim() || undefined });
+				}
 			}
-			ctx.ui.notify(
-				bridge ? `Phone bridge on (${bridge.config.repo}).` : "Phone bridge off. /phone on starts it.",
-				"info",
-			);
 		},
 	});
 }
@@ -124,16 +222,17 @@ function loadConfig(): BridgeConfig {
 	if (!existsSync(CONFIG_FILE))
 		throw new Error(`no phone setup yet (${CONFIG_FILE}). Run /setupweb in clinemin once.`);
 	const raw = JSON.parse(readFileSync(CONFIG_FILE, "utf8")) as Partial<BridgeConfig>;
+	const settings = readSettings();
 	if (!raw.repo || !raw.token || !raw.cwd || !raw.allowedUsers?.length)
 		throw new Error(`${CONFIG_FILE} is incomplete.`);
 	return {
 		repo: raw.repo,
 		token: unseal(raw.token),
 		allowedUsers: raw.allowedUsers.map((user) => user.toLowerCase()),
-		cwd: raw.cwd,
+		cwd: settings.cwd ?? raw.cwd,
 		folders: raw.folders,
-		provider: raw.provider,
-		model: raw.model,
+		provider: settings.provider ?? raw.provider,
+		model: settings.provider ? settings.model : raw.model,
 		pollSeconds: Math.max(3, raw.pollSeconds ?? 5),
 	};
 }
@@ -299,8 +398,9 @@ class Bridge {
 
 	private async runTurn(issue: number, text: string): Promise<void> {
 		const options = this.state.chats[issue]?.options ?? {};
-		const provider = options.provider ?? this.config.provider;
-		const model = options.model ?? this.config.model;
+		// The phone's pick, else the /phone box's, else this session's own model.
+		const provider = options.provider ?? this.config.provider ?? this.ctx.model?.provider;
+		const model = options.provider ? options.model : (this.config.model ?? this.ctx.model?.id);
 		const cwd = path.resolve(this.config.cwd, options.cwd ?? ".");
 		if (options.createFolder) mkdirSync(cwd, { recursive: true });
 		const key = `${provider}|${model}|${cwd}`;
