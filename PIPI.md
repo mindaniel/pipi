@@ -8,7 +8,7 @@ pipi is a fork of [pi](https://github.com/earendil-works/pi) (based on v1.12.0) 
 pipi
 ```
 
-`C:\Users\quang\bin\pipi.cmd` runs the built bundle (`packages/coding-agent/dist/bundle/cli.js`). Pick a model with `/model`.
+`C:\Users\quang\.local\bin\pipi.cmd` (on the Windows PATH) runs the built bundle (`packages/coding-agent/dist/bundle/cli.js`). Pick a model with `/model`.
 
 ## What pipi adds
 
@@ -24,7 +24,6 @@ pipi
 | `/runbatch` | `/runbatch <prompt file> <folder or files>`; also `prompt`, `add`, `go`, `stop`, `clear`, `fresh N`, `profiles a,b`, `status`. `pipi --runbatch "<prompt> <folder>"` starts one at launch. Replies are saved as `<batch>_reply.txt`. |
 | `/manager on` | Manager mode: delegate to the workers in `~/.pipi/team.json` (falls back to `~/.cline/team.json`). Each worker is its own pipi process on its own provider. |
 | `/phone on`, `pipi --phone` | The phone app (GitHub issue chats, setup in `~/.minh-mobile`). |
-| `/telegram on`, `pipi --telegram` | Telegram bot remote control (`~/.pipi/telegram.json`, or clinemin's saved setup). |
 | `/llamaserver` | Local llama.cpp: installed, started on port 9931 and updated once a day. pi's own `/llama` picks and downloads models. |
 | `/update` | `git pull`, `bun install` when dependencies changed, rebuild. Restart pipi afterwards. |
 | Themes | `claude-dark` and `claude-light` in `/settings`. |
@@ -47,4 +46,4 @@ Each web provider's code is imported on its first request (`web/providers.ts`), 
 
 ## Dropped from clinemin
 
-`/awake`, `/restart` (merged into `/update`), headless browser mode, and the Christmas tree. The hub daemon is replaced by pi's RPC mode.
+`/awake`, `/restart` (merged into `/update`), headless browser mode, the Christmas tree, and Telegram (the phone app covers it). The hub daemon is replaced by pi's RPC mode.
