@@ -10,7 +10,7 @@ node scripts/pre-commit-stage.mjs record || exit 1
 
 # Run the check script (formatting, linting and type checking of packages/* and apps/roam, the browser smoke check)
 echo "Running formatting, linting, and type checking..."
-npm run check
+node scripts/check.mjs
 CHECK=$?
 
 node scripts/pre-commit-stage.mjs restage || exit 1
