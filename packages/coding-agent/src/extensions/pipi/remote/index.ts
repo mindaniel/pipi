@@ -11,9 +11,11 @@ import { RemoteController, type TurnView } from "./controller.ts";
 import { boardKey, randomId, type Turn } from "./frame.ts";
 import { RemoteHost } from "./host.ts";
 import { Mailbox, Telegram } from "./mailbox.ts";
+import { readBeacon, saveBeacon } from "./phone.ts";
 import { loadBot, readRemote, saveBot, writeRemote } from "./store.ts";
 
 const LIVE_WIDGET = "remote-live";
+const QR_WIDGET = "remote-qr";
 const USER = "remote-user";
 const REPLY = "remote-reply";
 
@@ -105,10 +107,16 @@ function share(pi: ExtensionAPI, ctx: ExtensionContext): void {
 	}
 	host = new RemoteHost(pi, ctx, box);
 	void host.run();
-	ctx.ui.notify("This chat is shared. On the other PC: /remote → Control another chat.", "info");
+	// PCs set up before the chat id was kept in the bot: leave it there now, for the next PC.
+	const key = boardKey(loadBot()?.token ?? "");
+	void readBeacon(box.tg, key)
+		.then((found) => (found === undefined ? saveBeacon(box.tg, key, box.chatId) : undefined))
+		.catch(() => undefined);
+	ctx.ui.notify("This chat is shared. Another PC: /remote → Control another chat. Phone: scan the code.", "info");
 }
 
 async function remoteMenu(pi: ExtensionAPI, ctx: ExtensionCommandContext): Promise<void> {
+	ctx.ui.setWidget(QR_WIDGET, undefined);
 	const data = readRemote();
 	const TOKEN = data.token ? `Change the bot token (now @${data.botName ?? "?"})` : "Paste the bot token";
 	if (!data.token) {
@@ -117,10 +125,11 @@ async function remoteMenu(pi: ExtensionAPI, ctx: ExtensionCommandContext): Promi
 	}
 	const SHARE = host ? "Stop sharing this chat" : "Share this chat";
 	const CONTROL = "Control another chat";
+	const QR = "Show the QR code for the phone (Telegram)";
 	const controller = getControlling();
 	const STOP_TURN = controller ? `Stop the turn running on ${controller.name}` : "";
 	const LEAVE = controller ? `Stop controlling ${controller.name}` : "";
-	const options = [controller ? "" : SHARE, CONTROL, STOP_TURN, LEAVE, TOKEN].filter(Boolean);
+	const options = [controller ? "" : SHARE, CONTROL, STOP_TURN, LEAVE, QR, TOKEN].filter(Boolean);
 	const title = controller ? `Controlling ${controller.name}` : host ? "This chat is shared" : "Remote";
 	const picked = await ctx.ui.select(title, options);
 	if (picked === SHARE) {
@@ -128,8 +137,12 @@ async function remoteMenu(pi: ExtensionAPI, ctx: ExtensionCommandContext): Promi
 			await host.stop();
 			host = undefined;
 			ctx.ui.notify("This chat is no longer shared.", "info");
-		} else share(pi, ctx);
-	} else if (picked === CONTROL) await control(ctx);
+		} else {
+			share(pi, ctx);
+			if (host) await showQr(ctx);
+		}
+	} else if (picked === QR) await showQr(ctx);
+	else if (picked === CONTROL) await control(ctx);
 	else if (picked === STOP_TURN && controller) void controller.control.ask("stop");
 	else if (picked === LEAVE && controller) {
 		await controller.control.stop();
@@ -228,6 +241,27 @@ async function control(ctx: ExtensionCommandContext): Promise<void> {
 	});
 }
 
+/**
+ * A QR code that opens the chat with the bot on the phone; its Start button asks for the list of shared chats.
+ * Dark squares on light whatever the theme.
+ */
+async function showQr(ctx: ExtensionContext): Promise<void> {
+	const botName = readRemote().botName;
+	if (!botName) return;
+	const url = `https://t.me/${botName}?start=chats`;
+	// Loaded only when a code is shown, as before in /phone: the encoder is not needed at start.
+	const { renderUnicodeCompact } = await import("uqr");
+	ctx.ui.setWidget(QR_WIDGET, (_tui, theme) => {
+		// Block characters draw in the text colour: dark text (light theme) needs the code inverted.
+		const code = renderUnicodeCompact(url, { border: 2, invert: theme.appearance === "light" });
+		return new Text(
+			`${code}\nScan with the phone, then press Start in Telegram: ${url}\n(/remote again hides this)`,
+			1,
+			0,
+		);
+	});
+}
+
 /** Token, then the chat with the bot, found from a message sent to it; true when saved. */
 async function setupBot(ctx: ExtensionContext): Promise<boolean> {
 	const token = (
@@ -242,17 +276,21 @@ async function setupBot(ctx: ExtensionContext): Promise<boolean> {
 		ctx.ui.notify(`That token did not work: ${error instanceof Error ? error.message : String(error)}`, "error");
 		return false;
 	}
-	let owner = await tg.findOwnerChat().catch(() => undefined);
-	while (!owner) {
+	// Another PC set this bot up already: it left the chat id in the bot.
+	const key = boardKey(token);
+	let chatId = await readBeacon(tg, key).catch(() => undefined);
+	while (chatId === undefined) {
+		chatId = (await tg.findOwnerChat().catch(() => undefined))?.chatId;
+		if (chatId !== undefined) break;
 		const DONE = "Done";
 		const answer = await ctx.ui.select(`Send any message to @${botName} in Telegram, then pick Done.`, [
 			DONE,
 			"Cancel",
 		]);
 		if (answer !== DONE) return false;
-		owner = await tg.findOwnerChat().catch(() => undefined);
 	}
-	saveBot({ token, chatId: owner.chatId, botName });
-	ctx.ui.notify(`Saved @${botName}${owner.name ? ` (your chat as ${owner.name})` : ""}.`, "info");
+	await saveBeacon(tg, key, chatId).catch(() => undefined);
+	saveBot({ token, chatId, botName });
+	ctx.ui.notify(`Saved @${botName}. In Telegram, /chats picks a shared chat.`, "info");
 	return true;
 }

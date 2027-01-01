@@ -1,5 +1,5 @@
 // A pipi child process in RPC mode: started on a provider and model, sent one message at a time.
-// Used by team workers (/manager) and by the phone bridge, one process per worker or per phone chat.
+// Used by team workers (/manager), one process per worker.
 
 import { type ChildProcess, spawn } from "node:child_process";
 

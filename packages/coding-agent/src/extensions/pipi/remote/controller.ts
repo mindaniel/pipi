@@ -103,7 +103,7 @@ export class RemoteController {
 			this.v++;
 			const reqs = [...this.open.values()].map((o) => o.request);
 			const slot = { v: this.v, seen: now, name: os.hostname(), to: this.to, reqs };
-			const next: Board = { hosts: board.hosts, devices: { ...board.devices, [this.deviceId]: slot } };
+			const next: Board = { ...board, devices: { ...board.devices, [this.deviceId]: slot } };
 			prune(next, now);
 			await this.mailbox.write(next);
 		}

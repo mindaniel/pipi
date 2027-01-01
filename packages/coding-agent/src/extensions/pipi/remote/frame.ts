@@ -64,9 +64,19 @@ export interface DeviceSlot {
 	reqs: Request[];
 }
 
+/** Which shared window the Telegram chat (the phone) controls; that window reads the bot's messages. */
+export interface PhoneSlot {
+	to: string;
+	/** Last write by that window, ms; a silent window loses the phone to another. */
+	seen: number;
+	/** getUpdates offset: the next update to read. */
+	offset: number;
+}
+
 export interface Board {
 	hosts: Record<string, HostSlot>;
 	devices: Record<string, DeviceSlot>;
+	phone?: PhoneSlot;
 }
 
 export function emptyBoard(): Board {
@@ -96,7 +106,7 @@ export function openBoard(key: Buffer, sealed: Buffer): Board {
 	const plain = Buffer.concat([decipher.update(sealed.subarray(12, sealed.length - 16)), decipher.final()]);
 	// Wire input from the mailbox: fill what an older writer may have left out.
 	const board = JSON.parse(gunzipSync(plain).toString("utf8")) as Partial<Board>;
-	return { hosts: board.hosts ?? {}, devices: board.devices ?? {} };
+	return { hosts: board.hosts ?? {}, devices: board.devices ?? {}, ...(board.phone ? { phone: board.phone } : {}) };
 }
 
 const HOST_GONE_MS = 30 * 60_000;

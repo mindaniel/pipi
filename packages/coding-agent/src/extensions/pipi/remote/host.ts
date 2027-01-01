@@ -9,10 +9,20 @@ import { spawnSync } from "node:child_process";
 import os from "node:os";
 import type { ExtensionAPI, ExtensionContext } from "../../../core/extensions/types.ts";
 import { findCheckout, updatePipi } from "../update.ts";
-import { readTranscript } from "../web/mirror.ts";
-import { type Board, type HostSlot, prune, type Request, type Result, randomId, type Turn } from "./frame.ts";
+import {
+	type Board,
+	type HostSlot,
+	type PhoneSlot,
+	prune,
+	type Request,
+	type Result,
+	randomId,
+	type Turn,
+} from "./frame.ts";
 import type { Mailbox } from "./mailbox.ts";
+import { answerPick, type PhoneEvent, readPhone, sendPhone, sendPicker, showTyping } from "./phone.ts";
 import { SeenStore } from "./store.ts";
+import { readTranscript } from "./transcript.ts";
 
 const ACTIVE_POLL_MS = 500;
 const IDLE_POLL_MS = 2500;
@@ -28,6 +38,14 @@ const KEEP_TURNS = 3;
 const TURN_TEXT_MAX = 20_000;
 /** Time for the update's result to reach the board before the window restarts. */
 const RESTART_AFTER_MS = 4000;
+/** The phone's requests go through the same path as a PC's, under this device id. */
+const PHONE = "phone";
+/** The window reading the phone refreshes its claim this often; silent twice as long, another takes over. */
+const PHONE_BEAT_MS = 60_000;
+const PHONE_STALE_MS = 3 * 60_000;
+/** Replies to messages typed elsewhere go to the phone while it sent something this recently. */
+const PHONE_ACTIVE_MS = 15 * 60_000;
+const TYPING_EVERY_MS = 5000;
 /** Carries a window's board id into the pipi it restarts as, so PCs controlling it stay connected. */
 const ID_ENV = "PIPI_REMOTE_ID";
 
@@ -96,6 +114,11 @@ export class RemoteHost {
 	private turnDone = "";
 	private dirty = true;
 	private lastWrite = 0;
+	/** The phone slot as this window last wrote it, while it reads (or just handed off) the phone. */
+	private phone: PhoneSlot | undefined;
+	private phoneDirty = false;
+	private phoneActiveAt = 0;
+	private typingAt = 0;
 	/** Who sent the prompts not yet seen by the input event, oldest first. */
 	private readonly senders: { name: string; text: string }[] = [];
 
@@ -148,17 +171,101 @@ export class RemoteHost {
 			if (device.to === this.id)
 				for (const request of device.reqs.slice(0, 20)) this.onRequest(deviceId, device.name, request);
 		this.results = this.results.filter((r) => now - r.at < KEEP_RESULTS_MS);
+		await this.phoneRound(board, now);
 		const mine = board.hosts[this.id];
 		const lost = !mine || mine.v !== this.v;
 		const streaming = this.dirty && this.watchers(board) > 0;
-		if ((lost || streaming || now - this.lastWrite > HEARTBEAT_MS) && now - this.lastWrite >= WRITE_EVERY_MS) {
+		const due = lost || streaming || this.phoneDirty || now - this.lastWrite > HEARTBEAT_MS;
+		if (due && now - this.lastWrite >= WRITE_EVERY_MS) {
 			this.dirty = false;
+			this.phoneDirty = false;
 			this.lastWrite = now;
 			this.v++;
-			const next: Board = { hosts: { ...board.hosts, [this.id]: this.slot() }, devices: board.devices };
+			const phone = this.phone ?? board.phone;
+			const next: Board = {
+				hosts: { ...board.hosts, [this.id]: this.slot() },
+				devices: board.devices,
+				...(phone ? { phone } : {}),
+			};
 			prune(next, now);
 			await this.mailbox.write(next);
 		}
+	}
+
+	/**
+	 * The phone: read the bot's messages when this window has them, or claim them when their window went
+	 * silent. A claim is written first and read only after it held for a round, so two windows never both
+	 * answer the same message.
+	 */
+	private async phoneRound(board: Board, now: number): Promise<void> {
+		const slot = board.phone;
+		if (slot?.to !== this.id) {
+			const gone = !slot || !board.hosts[slot.to] || now - slot.seen > PHONE_STALE_MS;
+			// Handed off, or another window claimed it: stop reading.
+			this.phone = undefined;
+			if (gone && this.ctx) {
+				this.phone = { to: this.id, seen: now, offset: slot?.offset ?? 0 };
+				this.phoneDirty = true;
+			}
+			return;
+		}
+		this.phone ??= { ...slot };
+		// A write of another side carried an older copy: put this window's back.
+		if (slot.offset < this.phone.offset) this.phoneDirty = true;
+		if (now - this.phone.seen > PHONE_BEAT_MS) {
+			this.phone.seen = now;
+			this.phoneDirty = true;
+		}
+		const { tg, chatId } = this.mailbox;
+		let read: Awaited<ReturnType<typeof readPhone>>;
+		try {
+			read = await readPhone(tg, chatId, this.phone.offset);
+		} catch {
+			// A setup on another PC reading at the same moment, or the network: next round.
+			return;
+		}
+		if (read.offset !== this.phone.offset) {
+			this.phone.offset = read.offset;
+			this.phoneDirty = true;
+		}
+		for (const event of read.events) await this.onPhone(board, event);
+		const busy = this.ctx ? !this.ctx.isIdle() : false;
+		if (busy && now - this.phoneActiveAt < PHONE_ACTIVE_MS && now - this.typingAt > TYPING_EVERY_MS) {
+			this.typingAt = now;
+			await showTyping(tg, chatId).catch(() => undefined);
+		}
+	}
+
+	private async onPhone(board: Board, event: PhoneEvent): Promise<void> {
+		const { tg, chatId } = this.mailbox;
+		const t = this.now();
+		const k = `u${event.id}`;
+		if (event.kind === "pick") {
+			const target = board.hosts[event.to];
+			if (!target || event.to === this.id) {
+				await answerPick(tg, event.callbackId, target ? "Already this chat." : "That chat is gone.");
+				if (target) await sendPhone(tg, chatId, `Talking to ${target.name} · ${target.info}`);
+				return;
+			}
+			if (this.phone) this.phone = { ...this.phone, to: event.to, seen: t };
+			this.phoneDirty = true;
+			await answerPick(tg, event.callbackId, `Now ${target.name}`);
+			await sendPhone(tg, chatId, `Talking to ${target.name} · ${target.info}`);
+			return;
+		}
+		const text = event.text.trim();
+		if (/^\/(chats|start)\b/i.test(text)) {
+			const now = this.now();
+			const chats = Object.entries(board.hosts)
+				.filter(([, host]) => now - host.seen < 30 * 60_000)
+				.map(([id, host]) => ({ id, label: `${id === this.id ? "• " : ""}${host.name} · ${host.info}` }));
+			await sendPicker(tg, chatId, chats);
+			return;
+		}
+		this.phoneActiveAt = t;
+		const action = /^\/stop\b/i.test(text) ? "stop" : /^\/update\b/i.test(text) ? "update" : "prompt";
+		if (action === "update") await sendPhone(tg, chatId, `Updating pipi on ${os.hostname()}…`);
+		this.onRequest(PHONE, PHONE, { k, t, m: action, ...(action === "prompt" ? { b: text } : {}) });
 	}
 
 	slot(): HostSlot {
@@ -181,6 +288,11 @@ export class RemoteHost {
 	}
 
 	private reply(device: string, k: string, s: number, b?: string): void {
+		if (device === PHONE) {
+			// The phone is no PC on the board: its answers are messages. A sent prompt needs none.
+			if (b !== undefined) void sendPhone(this.mailbox.tg, this.mailbox.chatId, b).catch(() => undefined);
+			return;
+		}
 		this.results.push({ result: { d: device, k, s, ...(b === undefined ? {} : { b }) }, at: this.now() });
 		this.dirty = true;
 	}
@@ -209,11 +321,11 @@ export class RemoteHost {
 			}
 			case "stop":
 				this.ctx?.abort();
-				this.reply(deviceId, request.k, 200);
+				this.reply(deviceId, request.k, 200, "Stopped.");
 				return;
 			case "history": {
 				const file = this.ctx?.sessionManager.getSessionFile();
-				const entries = file ? (readTranscript(file) ?? []).slice(-6) : [];
+				const entries = file ? readTranscript(file).slice(-6) : [];
 				const text = entries.map(({ role, text: t }) => ({ role, text: t.slice(-4000) }));
 				this.reply(deviceId, request.k, 200, JSON.stringify(text));
 				return;
@@ -313,7 +425,22 @@ export class RemoteHost {
 
 	onAgentEnd(): void {
 		const turn = this.live();
-		if (turn) turn.done = true;
+		if (turn) {
+			turn.done = true;
+			this.toPhone(turn);
+		}
 		this.dirty = true;
+	}
+
+	/** A finished turn goes to the phone when the phone sent it, or while the phone is in use. */
+	private toPhone(turn: Turn): void {
+		if (this.phone?.to !== this.id) return;
+		const fromPhone = turn.from === PHONE;
+		if (!fromPhone && this.now() - this.phoneActiveAt > PHONE_ACTIVE_MS) return;
+		const steps = turn.tools.length ? `(${turn.tools.length} step${turn.tools.length === 1 ? "" : "s"})\n` : "";
+		const head = fromPhone ? "" : `${turn.from}: ${turn.user}\n\n`;
+		void sendPhone(this.mailbox.tg, this.mailbox.chatId, `${head}${steps}${turn.text || "(no text)"}`).catch(
+			() => undefined,
+		);
 	}
 }

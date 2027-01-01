@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -6,6 +6,8 @@ import { RemoteController, type TurnView } from "./controller.ts";
 import { boardKey, emptyBoard, openBoard, sealBoard } from "./frame.ts";
 import { RemoteHost } from "./host.ts";
 import { Mailbox, Telegram } from "./mailbox.ts";
+import { readBeacon, saveBeacon } from "./phone.ts";
+import { readTranscript } from "./transcript.ts";
 
 vi.mock("../web/secrets.ts", () => ({ seal: (v: string) => v, unseal: (v: string) => v }));
 // The update itself is not run: a pull and rebuild, then a restart of the test process.
@@ -27,6 +29,11 @@ function fakeTelegram() {
 		| undefined;
 	let nextId = 1;
 	const calls: string[] = [];
+	/** Incoming updates not yet confirmed (getUpdates with a higher offset drops them). */
+	let updates: { update_id: number; message?: unknown; callback_query?: unknown }[] = [];
+	let updateId = 100;
+	const sent: { text: string; buttons?: string[] }[] = [];
+	let shortDescription = "";
 	const store = (bytes: Buffer) => {
 		const id = `f${nextId++}`;
 		files.set(id, bytes);
@@ -78,11 +85,41 @@ function fakeTelegram() {
 			}
 			case "getFile":
 				return ok({ file_path: params.file_id });
+			case "getUpdates": {
+				const offset = Number(params.offset ?? 0);
+				updates = updates.filter((u) => u.update_id >= offset);
+				return ok(updates);
+			}
+			case "sendMessage": {
+				const markup = params.reply_markup as { inline_keyboard?: { text: string }[][] } | undefined;
+				sent.push({ text: String(params.text), buttons: markup?.inline_keyboard?.map((row) => row[0].text) });
+				return ok({ message_id: nextId++ });
+			}
+			case "answerCallbackQuery":
+			case "sendChatAction":
+			case "setMyCommands":
+				return ok(true);
+			case "setMyShortDescription":
+				shortDescription = String(params.short_description);
+				return ok(true);
+			case "getMyShortDescription":
+				return ok({ short_description: shortDescription });
 			default:
 				return new Response(JSON.stringify({ ok: false, error_code: 404, description: "Not Found" }));
 		}
 	}) as typeof fetch;
-	return { impl, calls, pinned: () => pinned };
+	return {
+		impl,
+		calls,
+		sent,
+		pinned: () => pinned,
+		/** A message typed in a chat (1 is the owner's). */
+		type: (text: string, chatId = 1) =>
+			updates.push({ update_id: updateId++, message: { chat: { id: chatId }, text } }),
+		/** A button of a sent list pressed. */
+		press: (data: string) =>
+			updates.push({ update_id: updateId++, callback_query: { id: "cb", data, message: { chat: { id: 1 } } } }),
+	};
 }
 
 function fakeWindow() {
@@ -228,5 +265,108 @@ describe("remote control", () => {
 		const error = await mailbox.read().catch((e: Error) => e);
 		expect(String(error)).toMatch(/network error/);
 		expect(String(error)).not.toContain("SECRET");
+	});
+});
+
+describe("the phone (Telegram chat)", () => {
+	function setup() {
+		const tg = fakeTelegram();
+		const mailbox = () => new Mailbox(new Telegram("TOKEN", tg.impl), 1, boardKey("TOKEN"));
+		const w1 = fakeWindow();
+		const w2 = fakeWindow();
+		const h1 = new RemoteHost(w1.pi as never, w1.ctx as never, mailbox());
+		const h2 = new RemoteHost(w2.pi as never, w2.ctx as never, mailbox());
+		let clock = Date.now();
+		const round = async () => {
+			clock += 1500;
+			vi.setSystemTime(clock);
+			await h1.tick();
+			await h2.tick();
+		};
+		return { tg, w1, w2, h1, h2, round };
+	}
+
+	it("one window takes the phone; a message runs there once and its reply comes back as a message", async () => {
+		const { tg, w1, w2, h1, round } = setup();
+		for (let i = 0; i < 3; i++) await round();
+		tg.type("hello from the phone");
+		tg.type("a stranger", 99);
+		for (let i = 0; i < 3; i++) await round();
+		expect(w1.sent).toEqual(["hello from the phone"]);
+		expect(w2.sent).toEqual([]);
+		h1.onInput("hello from the phone");
+		h1.onMessageEnd({ role: "assistant", content: [{ type: "text", text: "Hi phone." }] });
+		h1.onAgentEnd();
+		await vi.waitFor(() => expect(tg.sent.map((m) => m.text)).toEqual(["Hi phone."]));
+	});
+
+	it("/chats lists the shared chats as buttons, and a press moves the phone to that chat", async () => {
+		const { tg, w1, w2, h2, round } = setup();
+		for (let i = 0; i < 3; i++) await round();
+		tg.type("/start chats");
+		await round();
+		expect(tg.sent.at(-1)?.buttons).toHaveLength(2);
+		tg.press(`to:${h2.id}`);
+		for (let i = 0; i < 3; i++) await round();
+		expect(tg.sent.at(-1)?.text).toMatch(/^Talking to /);
+		tg.type("now you");
+		for (let i = 0; i < 3; i++) await round();
+		expect(w2.sent).toEqual(["now you"]);
+		expect(w1.sent).toEqual([]);
+	});
+
+	it("/stop and /update from the phone answer there", async () => {
+		const { tg, w1, round } = setup();
+		for (let i = 0; i < 3; i++) await round();
+		tg.type("/stop");
+		tg.type("/update");
+		for (let i = 0; i < 3; i++) await round();
+		await vi.waitFor(() =>
+			expect(tg.sent.map((m) => m.text)).toEqual(
+				expect.arrayContaining([
+					"Stopped.",
+					expect.stringMatching(/^Updating pipi on /),
+					"pipi is already up to date.",
+				]),
+			),
+		);
+		expect(w1.ctx.abort).toHaveBeenCalledOnce();
+	});
+
+	it("keeps the chat id in the bot, readable only with the token's key", async () => {
+		const tg = fakeTelegram();
+		const bot = new Telegram("TOKEN", tg.impl);
+		await saveBeacon(bot, boardKey("TOKEN"), 4242);
+		expect(await readBeacon(bot, boardKey("TOKEN"))).toBe(4242);
+		expect(await readBeacon(bot, boardKey("OTHER"))).toBeUndefined();
+	});
+});
+
+describe("chat history", () => {
+	it("folds an agent turn into one reply, without thinking or tool output", () => {
+		const file = path.join(home, "s.jsonl");
+		const line = (value: unknown) => `${JSON.stringify(value)}\n`;
+		writeFileSync(
+			file,
+			line({ type: "session", id: "s1" }) +
+				line({ type: "message", message: { role: "user", content: [{ type: "text", text: "list the files" }] } }) +
+				line({
+					type: "message",
+					message: {
+						role: "assistant",
+						content: [
+							{ type: "thinking", thinking: "hidden" },
+							{ type: "toolCall", name: "bash", arguments: { command: "ls" } },
+						],
+					},
+				}) +
+				line({ type: "message", message: { role: "toolResult", content: [{ type: "text", text: "x" }] } }) +
+				line({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "Two files." }] } }),
+		);
+		const entries = readTranscript(file);
+		expect(entries.map((entry) => entry.role)).toEqual(["user", "assistant"]);
+		expect(entries[1].text).toContain("`bash` ls");
+		expect(entries[1].text).toContain("Two files.");
+		expect(entries[1].text).not.toContain("hidden");
 	});
 });
