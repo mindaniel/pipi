@@ -12,6 +12,15 @@ import os from "node:os";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
 import type { ExtensionAPI, ExtensionContext } from "../../core/extensions/types.ts";
+import {
+	addModels,
+	findModels,
+	listModels,
+	PRESET_FILE,
+	parseContext,
+	removeModel,
+	setContext,
+} from "./llama-models.ts";
 
 const PORT = 9931;
 const SERVER_URL = `http://127.0.0.1:${PORT}`;
@@ -72,11 +81,41 @@ export function registerLlamaServer(pi: ExtensionAPI): void {
 	});
 
 	pi.registerCommand("llamaserver", {
-		description: "Local llama.cpp server: status, start, stop, install, update, autostart on|off",
+		description:
+			"Local llama.cpp server: status, add [path], remove, context [size], start, stop, install, update, autostart on|off",
 		handler: async (args, ctx) => {
 			const state = readState();
 			const [word = "status", value] = args.trim().split(/\s+/);
 			switch (word) {
+				case "add": {
+					// The rest of the line, not a word of it: Windows paths often have spaces.
+					const rest = args.trim().slice(word.length).trim();
+					await addFromPath(state, ctx, rest);
+					return;
+				}
+				case "context": {
+					if (ctx.model?.provider !== "llama.cpp") {
+						ctx.ui.notify("Pick a llama.cpp model with /model first.", "info");
+						return;
+					}
+					await chooseContext(pi, ctx, ctx.model, value);
+					return;
+				}
+				case "remove": {
+					const names = listModels().map((m) => m.name);
+					const name = value ?? (names.length ? await ctx.ui.select("Remove which model?", names) : undefined);
+					if (!name) {
+						if (!names.length) ctx.ui.notify("No models added yet. Use /llamaserver add.", "info");
+						return;
+					}
+					if (!removeModel(name)) {
+						ctx.ui.notify(`No model called ${name}.`, "error");
+						return;
+					}
+					if (await isUp()) await reloadModels(ctx);
+					ctx.ui.notify(`Removed ${name} from the list. Its files are still on disk.`, "info");
+					return;
+				}
 				case "start":
 					ctx.ui.notify(
 						(await ensureRunning(state, ctx)) ? `llama.cpp running at ${SERVER_URL}` : "Not started.",
@@ -102,6 +141,102 @@ export function registerLlamaServer(pi: ExtensionAPI): void {
 	});
 }
 
+/** `/llamaserver add`: lists the model(s) at a path in models.ini and has the running server pick them up. */
+async function addFromPath(state: LlamaState, ctx: ExtensionContext, given: string): Promise<void> {
+	const typed = given || (await ctx.ui.input("Path to a .gguf file, or a folder of models", "D:\\models"));
+	// Explorer's "Copy as path" wraps the path in quotes.
+	const target = typed?.trim().replace(/^["']|["']$/g, "");
+	if (!target) return;
+	if (!existsSync(target)) {
+		ctx.ui.notify(`Nothing at ${target}`, "error");
+		return;
+	}
+	const added = addModels(findModels(target));
+	if (!added.length) {
+		ctx.ui.notify(`No new .gguf models at ${target}`, "info");
+		return;
+	}
+	const names = added.map((m) => m.name).join(", ");
+	if (!existsSync(binaryPath(state))) {
+		ctx.ui.notify(`Added ${names}. Run /llamaserver install, then /llamaserver start.`, "info");
+		return;
+	}
+	if (await isUp()) {
+		await reloadModels(ctx);
+		// A server started before there was a list does not read it: restart that one.
+		if (!(await serves(added[0].name))) {
+			stopServer();
+			for (let i = 0; i < 20 && (await isUp()); i++) await new Promise((resolve) => setTimeout(resolve, 500));
+		}
+	}
+	await ensureRunning(state, ctx);
+	ctx.ui.notify(
+		(await serves(added[0].name))
+			? `Added ${names}. Pick it with /model.`
+			: `Added ${names}, but the running server does not list it. Close other pipi windows, then /llamaserver stop and start.`,
+		"info",
+	);
+}
+
+const CONTEXT_SIZES = [...[16, 32, 64, 128, 256, 400, 700].map((k) => `${k}k`), "1m"];
+
+/** Asks for (or takes) a context size, writes it to models.ini and makes the server and pipi use it. */
+async function chooseContext(
+	pi: ExtensionAPI,
+	ctx: ExtensionContext,
+	model: NonNullable<ExtensionContext["model"]>,
+	given?: string,
+): Promise<void> {
+	// Only models in models.ini can be given their own size.
+	if (!listModels().some((m) => m.name === model.id)) {
+		if (given !== undefined) ctx.ui.notify(`${model.id} was not added with /llamaserver add.`, "info");
+		return;
+	}
+	const current = `${Math.round(model.contextWindow / 1024)}k`;
+	const keep = `Keep ${current}`;
+	const other = "Other...";
+	let typed =
+		given ??
+		(await ctx.ui.select(`Context for ${model.id}`, [keep, ...CONTEXT_SIZES.filter((s) => s !== current), other]));
+	if (typed === other) typed = await ctx.ui.input("Context size in tokens", "96k");
+	if (typed === undefined || typed === keep) return;
+	const size = parseContext(typed);
+	if (!size) {
+		ctx.ui.notify(`${typed} is not a context size. Try 64k or 65536.`, "error");
+		return;
+	}
+	if (size === model.contextWindow) return;
+	setContext(model.id, size);
+	if (await isUp()) {
+		// A loaded model keeps its old size until it is loaded again.
+		await fetch(`${SERVER_URL}/models/unload`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ model: model.id }),
+			signal: AbortSignal.timeout(30_000),
+		}).catch(() => undefined);
+		await reloadModels(ctx);
+	}
+	const updated = ctx.modelRegistry.find(model.provider, model.id);
+	await pi.setModel({ ...(updated ?? model), contextWindow: size, maxTokens: size });
+	ctx.ui.notify(`${model.id}: context ${Math.round(size / 1024)}k, used from the next message.`, "info");
+}
+
+async function reloadModels(ctx: ExtensionContext): Promise<void> {
+	await fetch(`${SERVER_URL}/models?reload=1`, { signal: AbortSignal.timeout(10_000) }).catch(() => undefined);
+	await refreshLlamaModels(ctx);
+}
+
+async function serves(name: string): Promise<boolean> {
+	try {
+		const res = await fetch(`${SERVER_URL}/models`, { signal: AbortSignal.timeout(5_000) });
+		const body = (await res.json()) as { data?: { id: string }[] };
+		return body.data?.some((m) => m.id === name) ?? false;
+	} catch {
+		return false;
+	}
+}
+
 async function isUp(): Promise<boolean> {
 	try {
 		const res = await fetch(`${SERVER_URL}/health`, { signal: AbortSignal.timeout(800) });
@@ -116,7 +251,7 @@ async function status(state: LlamaState): Promise<string> {
 	return [
 		`server: ${(await isUp()) ? `running at ${SERVER_URL}` : "not running"}`,
 		`llama.cpp: ${existsSync(bin) ? `build ${installedBuild(bin) ?? "?"} in ${path.dirname(bin)}` : "not installed (/llamaserver install)"}`,
-		`models: ${modelsDir(state)}`,
+		`models: ${listModels().length} added by path (/llamaserver add), plus ${modelsDir(state)}`,
 		`autostart: ${state.autoStart === false ? "off" : "on"}, daily update check: ${state.autoUpdate === false ? "off" : "on"}`,
 	].join("\n");
 }
@@ -158,6 +293,10 @@ async function ensureRunning(state: LlamaState, ctx: ExtensionContext): Promise<
 		String(PORT),
 		"--models-dir",
 		modelsDir(state),
+		// The list /llamaserver add writes, unless extraArgs names its own.
+		...(existsSync(PRESET_FILE) && !state.extraArgs?.includes("--models-preset")
+			? ["--models-preset", PRESET_FILE]
+			: []),
 		...(state.extraArgs?.split(/\s+/).filter(Boolean) ?? []),
 	];
 	const child = spawn(bin, args, { detached: true, stdio: "ignore", windowsHide: true });
@@ -183,7 +322,10 @@ function stopServer(): void {
 	const pid = Number(existsSync(pidFile) ? readFileSync(pidFile, "utf8") : "");
 	if (!pid) return;
 	try {
-		process.kill(pid);
+		// The router runs each loaded model as a child, which Windows leaves running (and holding its memory)
+		// when only the parent is killed: /T takes the whole tree.
+		if (process.platform === "win32") spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true });
+		else process.kill(pid);
 	} catch {
 		// Already gone.
 	}

@@ -1,4 +1,5 @@
 import type { ExtensionAPI, ExtensionCommandContext } from "../../core/extensions/types.ts";
+import { askLoadOptions, useLoadedModel } from "../pipi/llama-load-options.ts";
 import { formatBytes, LlamaClient, type LlamaModelInfo, normalizeLlamaServerUrl } from "./client.ts";
 import { findHuggingFaceToken, HuggingFaceClient } from "./huggingface.ts";
 import { llamaModelIsLoaded } from "./model-kind.ts";
@@ -67,6 +68,8 @@ export default function llamaExtension(pi: ExtensionAPI): void {
 		catalog: LlamaModelInfo[],
 		target: LlamaModelInfo,
 	): Promise<void> => {
+		const options = await askLoadOptions(pi, ctx, ui, client, target);
+		if (!options) return;
 		const loaded = catalog.filter((model) => model.id !== target.id && llamaModelIsLoaded(model));
 		let replace = false;
 		if (loaded.length > 0) {
@@ -107,6 +110,7 @@ export default function llamaExtension(pi: ExtensionAPI): void {
 			ctx.ui.notify(
 				loadedModel?.status.value === "loaded" ? `Loaded ${target.id}` : `Load started for ${target.id}`,
 			);
+			if (loadedModel?.status.value === "loaded") await useLoadedModel(pi, ctx, target.id, options);
 		} catch (error) {
 			if (replace) {
 				try {
