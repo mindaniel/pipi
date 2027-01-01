@@ -68,7 +68,6 @@ import { printTimings, resetTimings, time } from "./core/timings.ts";
 import { hasTrustRequiringProjectResources, ProjectTrustStore } from "./core/trust-manager.ts";
 import { builtInExtensions } from "./extensions/index.ts";
 import { loadMcpCommand } from "./extensions/mcp/cli.lazy.ts";
-import { loadAttachCommand } from "./extensions/pipi/remote/cli.lazy.ts"; // pipi: pipi attach
 import { runMigrations, showDeprecationWarnings } from "./migrations.ts";
 import { writeDiagnosticsToStderr } from "./modes/diagnostics-stderr.ts";
 import { InteractiveMode, runPrintMode, runRpcMode } from "./modes/index.ts";
@@ -667,13 +666,6 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 	}
 
 	if (await handleConfigCommand(args, { extensionFactories })) {
-		return;
-	}
-
-	// pipi: control a pipi window on another PC; loaded only when used.
-	if (args[0] === "attach") {
-		const { runAttach } = await loadAttachCommand();
-		process.exitCode = await runAttach(args.slice(1));
 		return;
 	}
 

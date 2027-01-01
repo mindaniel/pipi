@@ -1,18 +1,45 @@
-// Remote control: share this window so another PC can pick it with `pipi attach` and control it, through a
-// Telegram bot's pinned message. Both PCs only need the same bot token. The menu lives in the /phone box;
+// /remote: share this chat so another PC can control it, or control a chat shared on another PC, in this
+// same window: you type as usual, its messages show as usual. Both PCs only need the same Telegram bot token;
 // `pipi --remote` shares the window at start.
 
-import type { ExtensionAPI, ExtensionContext } from "../../../core/extensions/types.ts";
-import { boardKey } from "./frame.ts";
+import { Container, Markdown, Text } from "@earendil-works/pi-tui";
+import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "../../../core/extensions/types.ts";
+import { UserMessageComponent } from "../../../modes/interactive/components/user-message.ts";
+import { getMarkdownTheme } from "../../../modes/interactive/theme/theme.ts";
+import { RemoteController, type TurnView } from "./controller.ts";
+import { boardKey, randomId, type Turn } from "./frame.ts";
 import { RemoteHost } from "./host.ts";
 import { Mailbox, Telegram } from "./mailbox.ts";
-import { loadBot, readRemote, saveBot } from "./store.ts";
+import { loadBot, readRemote, saveBot, writeRemote } from "./store.ts";
 
-// Kept across /new and /resume, like the phone bridge.
+const LIVE_WIDGET = "remote-live";
+const USER = "remote-user";
+const REPLY = "remote-reply";
+
+// Kept across /new and /resume, which load the extension again for the new session.
 let host: RemoteHost | undefined;
+let controller: { control: RemoteController; sessionId: string; name: string } | undefined;
 
 export function registerRemote(pi: ExtensionAPI): void {
-	pi.registerFlag("remote", { description: "Share this window for pipi attach on another PC", type: "boolean" });
+	pi.registerFlag("remote", { description: "Share this chat for /remote on another PC", type: "boolean" });
+	pi.registerMessageRenderer<{ from: string }>(USER, (message, _options, theme) => {
+		const box = new Container();
+		box.addChild(new Text(theme.fg("dim", `${message.details?.from ?? ""}`), 1, 0));
+		box.addChild(new UserMessageComponent(String(message.content)));
+		return box;
+	});
+	pi.registerMessageRenderer<{ tools: string[] }>(REPLY, (message, { outputPad, expanded }, theme) => {
+		const box = new Container();
+		const tools = message.details?.tools ?? [];
+		if (tools.length) {
+			const lines = expanded ? tools : tools.slice(-3);
+			const more = tools.length > lines.length ? ` (+${tools.length - lines.length} more)` : "";
+			box.addChild(new Text(theme.fg("dim", lines.map((t) => `· ${t}`).join("\n") + more), outputPad, 0));
+		}
+		box.addChild(new Markdown(String(message.content), outputPad, 0, getMarkdownTheme()));
+		return box;
+	});
+
 	pi.on("session_start", async (_event, ctx) => {
 		if (host) {
 			host.pi = pi;
@@ -23,10 +50,32 @@ export function registerRemote(pi: ExtensionAPI): void {
 		if (event.reason === "quit" || event.reason === "reload") {
 			await host?.stop();
 			host = undefined;
-		} else if (host) host.ctx = undefined;
+			await controller?.control.stop();
+			controller = undefined;
+			return;
+		}
+		if (host) host.ctx = undefined;
+		// Leaving the controlled view (/new, /resume) ends the control; its messages stay in that session.
+		if (controller) {
+			await controller.control.stop();
+			controller = undefined;
+		}
 	});
-	pi.on("input", async (event) => {
+	pi.on("input", async (event, ctx) => {
+		if (controlling(ctx) && controller) {
+			const control = controller.control;
+			const text = event.text.trim();
+			const stop = /^\/stop$/i.test(text);
+			if (text) {
+				ctx.ui.setWidget(LIVE_WIDGET, [stop ? "stopping…" : "sending…"]);
+				void control.ask(stop ? "stop" : "prompt", stop ? undefined : text).then((result) => {
+					if (result.s !== 200) ctx.ui.notify(`Not sent: ${result.b ?? result.s}`, "error");
+				});
+			}
+			return { action: "handled" };
+		}
 		host?.onInput(event.text);
+		return { action: "continue" };
 	});
 	pi.on("message_update", async (event) => host?.onMessageUpdate(event.message));
 	pi.on("message_end", async (event) => host?.onMessageEnd(event.message));
@@ -34,44 +83,151 @@ export function registerRemote(pi: ExtensionAPI): void {
 		if (!event.parentToolCallId) host?.onToolStart(event.toolName, event.args);
 	});
 	pi.on("agent_end", async () => host?.onAgentEnd());
+
+	pi.registerCommand("remote", {
+		description: "Share this chat with another PC, or control a chat shared there (Telegram bot)",
+		handler: async (_args, ctx) => remoteMenu(pi, ctx),
+	});
+}
+
+/** True when this window shows the chat controlled on another PC. */
+function controlling(ctx: ExtensionContext): boolean {
+	return !!controller && ctx.sessionManager.getSessionId() === controller.sessionId;
+}
+
+function mailbox(): Mailbox | undefined {
+	const bot = loadBot();
+	return bot ? new Mailbox(new Telegram(bot.token), bot.chatId, boardKey(bot.token)) : undefined;
 }
 
 function share(pi: ExtensionAPI, ctx: ExtensionContext): void {
-	const bot = loadBot();
-	if (!bot) {
-		ctx.ui.notify("Remote control: paste the bot token first (/phone → Remote control).", "error");
+	const box = mailbox();
+	if (!box) {
+		ctx.ui.notify("Remote: paste the bot token first (/remote).", "error");
 		return;
 	}
-	host = new RemoteHost(pi, ctx, new Mailbox(new Telegram(bot.token), bot.chatId, boardKey(bot.token)));
+	host = new RemoteHost(pi, ctx, box);
 	void host.run();
-	ctx.ui.notify("This chat is shared. On the other PC run: pipi attach", "info");
+	ctx.ui.notify("This chat is shared. On the other PC: /remote → Control another chat.", "info");
 }
 
-/** The line shown in the /phone box. */
-export function remoteLabel(): string {
-	if (!readRemote().token) return "Remote control from other PCs: not set up";
-	return `Remote control from other PCs: ${host ? "this chat is shared" : "off"}`;
-}
-
-/** The remote-control part of the /phone box. */
-export async function remoteMenu(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void> {
+async function remoteMenu(pi: ExtensionAPI, ctx: ExtensionCommandContext): Promise<void> {
 	const data = readRemote();
-	const SHARE = host ? "Stop sharing this chat" : "Share this chat";
 	const TOKEN = data.token ? `Change the bot token (now @${data.botName ?? "?"})` : "Paste the bot token";
-	const picked = await ctx.ui.select(remoteLabel(), data.token ? [SHARE, TOKEN] : [TOKEN]);
+	if (!data.token) {
+		if (await setupBot(ctx)) await remoteMenu(pi, ctx);
+		return;
+	}
+	const SHARE = host ? "Stop sharing this chat" : "Share this chat";
+	const CONTROL = "Control another chat";
+	const STOP_TURN = controller ? `Stop the turn running on ${controller.name}` : "";
+	const LEAVE = controller ? `Stop controlling ${controller.name}` : "";
+	const options = [controller ? "" : SHARE, CONTROL, STOP_TURN, LEAVE, TOKEN].filter(Boolean);
+	const title = controller ? `Controlling ${controller.name}` : host ? "This chat is shared" : "Remote";
+	const picked = await ctx.ui.select(title, options);
 	if (picked === SHARE) {
 		if (host) {
 			await host.stop();
 			host = undefined;
 			ctx.ui.notify("This chat is no longer shared.", "info");
 		} else share(pi, ctx);
-	} else if (picked === TOKEN && (await setupBot(ctx))) share(pi, ctx);
+	} else if (picked === CONTROL) await control(pi, ctx);
+	else if (picked === STOP_TURN && controller) void controller.control.ask("stop");
+	else if (picked === LEAVE && controller) {
+		await controller.control.stop();
+		controller = undefined;
+		ctx.ui.setWidget(LIVE_WIDGET, undefined);
+		ctx.ui.notify("Stopped controlling. This window is yours again (/new for a fresh chat).", "info");
+	} else if (picked === TOKEN && (await setupBot(ctx))) ctx.ui.notify("Bot token saved.", "info");
+}
+
+/** Lists the chats shared on the board, opens the picked one in a new local view and connects. */
+async function control(pi: ExtensionAPI, ctx: ExtensionCommandContext): Promise<void> {
+	const box = mailbox();
+	if (!box) return;
+	try {
+		await box.read();
+	} catch (error) {
+		ctx.ui.notify(`Remote: ${error instanceof Error ? error.message : String(error)}`, "error");
+		return;
+	}
+	const now = Date.now();
+	const hosts = Object.entries(box.board.hosts).filter(([id, h]) => id !== host?.id && now - h.seen < 30 * 60_000);
+	if (!hosts.length) {
+		ctx.ui.notify("No shared chats. On the other PC: /remote → Share this chat.", "info");
+		return;
+	}
+	const labels = hosts.map(([, h]) => `${h.name} · ${h.info}${h.busy ? " (working)" : ""}`);
+	const picked = await ctx.ui.select("Control which chat?", labels);
+	const chosen = hosts[labels.indexOf(picked ?? "")];
+	if (!chosen) return;
+	const [hostId, slot] = chosen;
+
+	await controller?.control.stop();
+	controller = undefined;
+	if (host) {
+		// One job per window: the shared chat would be replaced by the controlled one.
+		await host.stop();
+		host = undefined;
+	}
+	const data = readRemote();
+	const deviceId = data.deviceId ?? randomId(4);
+	if (!data.deviceId) writeRemote({ ...data, deviceId });
+
+	await ctx.newSession({
+		withSession: async (view) => {
+			pi.setSessionName(`Remote: ${slot.name}`);
+			const live = (turn: Turn) => {
+				const lines = turn.text.split("\n").filter(Boolean).slice(-6);
+				const tools = turn.tools.slice(-2).map((t) => `· ${t}`);
+				view.ui.setWidget(LIVE_WIDGET, [`${slot.name} is working…  (/stop stops it)`, ...tools, ...lines]);
+			};
+			const turnView: TurnView = {
+				started: (turn) => {
+					view.ui.setWidget(LIVE_WIDGET, undefined);
+					void view.sendMessage({
+						customType: USER,
+						content: turn.user,
+						display: true,
+						details: { from: turn.from },
+					});
+				},
+				progress: live,
+				finished: (turn) => {
+					view.ui.setWidget(LIVE_WIDGET, undefined);
+					void view.sendMessage({
+						customType: REPLY,
+						content: turn.text || "(no text)",
+						display: true,
+						details: { tools: turn.tools },
+					});
+				},
+				trouble: (message) => view.ui.setStatus("remote", `remote: ${message}`),
+			};
+			const control = new RemoteController(box, deviceId, hostId, turnView);
+			controller = { control, sessionId: view.sessionManager.getSessionId(), name: slot.name };
+			void control.run();
+			view.ui.setWidget(LIVE_WIDGET, [`Connecting to ${slot.name}…`]);
+			const history = await control.ask("history");
+			view.ui.setWidget(LIVE_WIDGET, undefined);
+			if (history.s === 200 && history.b)
+				for (const entry of JSON.parse(history.b) as { role: string; text: string }[])
+					await view.sendMessage(
+						entry.role === "user"
+							? { customType: USER, content: entry.text, display: true, details: { from: slot.name } }
+							: { customType: REPLY, content: entry.text, display: true, details: { tools: [] } },
+					);
+			control.showing = true;
+			view.ui.setStatus("remote", `controlling ${slot.name}`);
+			view.ui.notify(`Controlling ${slot.name}. Type as usual; /stop stops its turn; /remote to leave.`, "info");
+		},
+	});
 }
 
 /** Token, then the chat with the bot, found from a message sent to it; true when saved. */
 async function setupBot(ctx: ExtensionContext): Promise<boolean> {
 	const token = (
-		await ctx.ui.input("Bot token from @BotFather (use the same one on every PC; it is sealed here)", "")
+		await ctx.ui.input("Bot token from @BotFather (the same one on every PC; it is sealed here)", "")
 	)?.trim();
 	if (!token) return false;
 	const tg = new Telegram(token);

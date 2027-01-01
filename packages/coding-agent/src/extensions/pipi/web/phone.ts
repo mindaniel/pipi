@@ -14,7 +14,6 @@ import os from "node:os";
 import path from "node:path";
 import { getSessionsDir } from "../../../config.ts";
 import type { ExtensionAPI, ExtensionContext } from "../../../core/extensions/types.ts";
-import { remoteLabel, remoteMenu } from "../remote/index.ts";
 import {
 	describeChat,
 	type LocalChat,
@@ -173,7 +172,7 @@ export function registerPhone(pi: ExtensionAPI): void {
 		}
 	});
 	pi.registerCommand("phone", {
-		description: "Phone app bridge and remote control from other PCs: start or stop, model, folder, QR code",
+		description: "Phone app bridge: start or stop it, pick its model and folder, show the QR code",
 		handler: async (args, ctx) => {
 			ctx.ui.setWidget(QR_WIDGET, undefined);
 			const word = args.trim().toLowerCase();
@@ -199,16 +198,11 @@ export function registerPhone(pi: ExtensionAPI): void {
 				const address = "Change the phone app address";
 				const mirroring = settings.mirrorTerminal !== false;
 				const mirror = `Show terminal chats on the phone: ${mirroring ? "on" : "off"}`;
-				const remote = remoteLabel();
 				const picked = await ctx.ui.select(
 					`Phone bridge: ${bridge ? `on, watching ${bridge.config.repo}` : "off"}`,
-					[bridge ? STOP : START, mirror, model, folder, qr, address, remote],
+					[bridge ? STOP : START, mirror, model, folder, qr, address],
 				);
 				if (picked === undefined) return;
-				if (picked === remote) {
-					await remoteMenu(pi, ctx);
-					return;
-				}
 				if (picked === mirror) {
 					saveSettings({ ...settings, mirrorTerminal: !mirroring });
 					if (bridge) bridge.config.mirrorTerminal = !mirroring;

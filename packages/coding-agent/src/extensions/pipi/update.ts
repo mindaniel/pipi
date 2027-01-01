@@ -19,7 +19,6 @@ const PATCHED_FILES = [
 	"packages/coding-agent/install-lock/package-lock.json",
 	"bun.lock",
 	"README.md",
-	"packages/coding-agent/src/main.ts",
 ];
 
 /** Registers /update. */

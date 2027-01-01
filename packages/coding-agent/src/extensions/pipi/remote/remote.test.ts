@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { AttachClient } from "./client.ts";
+import { RemoteController, type TurnView } from "./controller.ts";
 import { boardKey, emptyBoard, openBoard, sealBoard } from "./frame.ts";
 import { RemoteHost } from "./host.ts";
 import { Mailbox, Telegram } from "./mailbox.ts";
@@ -125,15 +125,17 @@ describe("remote control", () => {
 		const w2 = fakeWindow();
 		const h1 = new RemoteHost(w1.pi as never, w1.ctx as never, mailbox());
 		const h2 = new RemoteHost(w2.pi as never, w2.ctx as never, mailbox());
-		const out: Record<string, string> = { a: "", b: "" };
-		const a = new AttachClient(mailbox(), "deva", h1.id, (text) => {
-			out.a += text;
+		const out: Record<string, string[]> = { a: [], b: [] };
+		const view = (log: string[]): TurnView => ({
+			started: (turn) => log.push(`user ${turn.from}: ${turn.user}`),
+			progress: (turn) => log.push(`live ${turn.text} [${turn.tools.join(",")}]`),
+			finished: (turn) => log.push(`reply ${turn.text} [${turn.tools.join(",")}]`),
+			trouble: (message) => log.push(`trouble ${message}`),
 		});
-		const b = new AttachClient(mailbox(), "devb", h1.id, (text) => {
-			out.b += text;
-		});
-		a.rendering = true;
-		b.rendering = true;
+		const a = new RemoteController(mailbox(), "deva", h1.id, view(out.a));
+		const b = new RemoteController(mailbox(), "devb", h1.id, view(out.b));
+		a.showing = true;
+		b.showing = true;
 		let clock = Date.now();
 		/** One round each, in an order where every write lands between the others' read and write. */
 		const round = async () => {
@@ -179,11 +181,10 @@ describe("remote control", () => {
 		h1.onMessageEnd({ role: "assistant", content: [{ type: "text", text: "Hi, done." }] });
 		h1.onAgentEnd();
 		for (let i = 0; i < 4; i++) await round();
-		for (const text of [out.a, out.b]) {
-			expect(text).toContain("here >");
-			expect(text).toContain("hello there");
-			expect(text).toContain("· bash ls");
-			expect(text).toContain("Hi, done.");
+		for (const log of [out.a, out.b]) {
+			expect(log[0]).toBe("user here: hello there");
+			expect(log).toContain("live Hi [bash ls]");
+			expect(log.at(-1)).toBe("reply Hi, done. [bash ls]");
 		}
 	});
 
