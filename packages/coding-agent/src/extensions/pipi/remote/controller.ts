@@ -76,6 +76,7 @@ export class RemoteController {
 			try {
 				await this.tick();
 			} catch (error) {
+				if (this.stopped) break;
 				this.view.trouble(error instanceof Error ? error.message : String(error));
 				await sleep(5000);
 			}
@@ -109,6 +110,8 @@ export class RemoteController {
 	}
 
 	onHost(host: HostSlot): void {
+		// A read that was under way when control stopped: the view may belong to a session that is gone.
+		if (this.stopped) return;
 		this.busy = host.busy;
 		for (const result of host.res) {
 			if (result.d !== this.deviceId) continue;

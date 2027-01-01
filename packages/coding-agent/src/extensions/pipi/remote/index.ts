@@ -131,7 +131,7 @@ async function remoteMenu(pi: ExtensionAPI, ctx: ExtensionCommandContext): Promi
 			host = undefined;
 			ctx.ui.notify("This chat is no longer shared.", "info");
 		} else share(pi, ctx);
-	} else if (picked === CONTROL) await control(pi, ctx);
+	} else if (picked === CONTROL) await control(ctx);
 	else if (picked === STOP_TURN && controller) void controller.control.ask("stop");
 	else if (picked === LEAVE && controller) {
 		await controller.control.stop();
@@ -142,7 +142,7 @@ async function remoteMenu(pi: ExtensionAPI, ctx: ExtensionCommandContext): Promi
 }
 
 /** Lists the chats shared on the board, opens the picked one in a new local view and connects. */
-async function control(pi: ExtensionAPI, ctx: ExtensionCommandContext): Promise<void> {
+async function control(ctx: ExtensionCommandContext): Promise<void> {
 	const box = mailbox();
 	if (!box) return;
 	try {
@@ -174,18 +174,24 @@ async function control(pi: ExtensionAPI, ctx: ExtensionCommandContext): Promise<
 	const deviceId = data.deviceId ?? randomId(4);
 	if (!data.deviceId) writeRemote({ ...data, deviceId });
 
+	// Only the context handed to withSession is valid after the switch; the captured pi and ctx are not.
 	await ctx.newSession({
+		setup: async (sessionManager) => {
+			sessionManager.appendSessionInfo(`Remote: ${slot.name}`);
+		},
 		withSession: async (view) => {
-			pi.setSessionName(`Remote: ${slot.name}`);
 			const live = (turn: Turn) => {
 				const lines = turn.text.split("\n").filter(Boolean).slice(-6);
 				const tools = turn.tools.slice(-2).map((t) => `· ${t}`);
 				view.ui.setWidget(LIVE_WIDGET, [`${slot.name} is working…  (/stop stops it)`, ...tools, ...lines]);
 			};
+			// Sent after the view may be gone (left with /new): nothing to show it in then.
+			const post = (message: Parameters<typeof view.sendMessage>[0]) =>
+				view.sendMessage(message).catch(() => undefined);
 			const turnView: TurnView = {
 				started: (turn) => {
 					view.ui.setWidget(LIVE_WIDGET, undefined);
-					void view.sendMessage({
+					void post({
 						customType: USER,
 						content: turn.user,
 						display: true,
@@ -195,7 +201,7 @@ async function control(pi: ExtensionAPI, ctx: ExtensionCommandContext): Promise<
 				progress: live,
 				finished: (turn) => {
 					view.ui.setWidget(LIVE_WIDGET, undefined);
-					void view.sendMessage({
+					void post({
 						customType: REPLY,
 						content: turn.text || "(no text)",
 						display: true,
