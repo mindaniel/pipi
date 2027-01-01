@@ -8,6 +8,16 @@ import { RemoteHost } from "./host.ts";
 import { Mailbox, Telegram } from "./mailbox.ts";
 
 vi.mock("../web/secrets.ts", () => ({ seal: (v: string) => v, unseal: (v: string) => v }));
+// The update itself is not run: a pull and rebuild, then a restart of the test process.
+const updateCalls: string[] = [];
+vi.mock("../update.ts", () => ({
+	findCheckout: () => "C:/pipi",
+	updatePipi: async (root: string, report: (text: string, level: string) => void) => {
+		updateCalls.push(root);
+		report("pipi is already up to date.", "info");
+		return "current";
+	},
+}));
 
 /** A fake Bot API holding one chat's pinned document message. */
 function fakeTelegram() {
@@ -84,7 +94,7 @@ function fakeWindow() {
 		isIdle: () => idle,
 		abort: vi.fn(),
 		sessionManager: { getSessionFile: () => undefined },
-		ui: { setStatus: () => {} },
+		ui: { setStatus: () => {}, notify: () => {} },
 	};
 	const pi = { getSessionName: () => "chat", sendUserMessage: (text: string) => sent.push(text) };
 	return {
@@ -186,6 +196,19 @@ describe("remote control", () => {
 			expect(log).toContain("live Hi [bash ls]");
 			expect(log.at(-1)).toBe("reply Hi, done. [bash ls]");
 		}
+	});
+
+	it("runs /update from a controlling PC in the shared window and answers with its outcome", async () => {
+		const { a, round } = setup();
+		const update = a.ask("update");
+		for (let i = 0; i < 4; i++) await round();
+		await expect(update).resolves.toEqual({
+			d: "deva",
+			k: expect.any(String),
+			s: 200,
+			b: "pipi is already up to date.",
+		});
+		expect(updateCalls).toEqual(["C:/pipi"]);
 	});
 
 	it("takes a stopped window off the list", async () => {

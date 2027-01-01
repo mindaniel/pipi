@@ -5,6 +5,10 @@ import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext } from "../../core/extensions/types.ts";
+import { forwardToRemote } from "./remote/control-state.ts";
+
+/** Where progress goes: the window's notifications, or a remote request's answer. */
+export type Report = (text: string, level: "info" | "warning" | "error") => void;
 
 /** pi files pipi changes; a conflict anywhere else is unexpected. Each pipi line there is marked `// pipi:`. */
 const PATCHED_FILES = [
@@ -26,19 +30,21 @@ export function registerUpdateCommand(pi: ExtensionAPI): void {
 	pi.registerCommand("update", {
 		description: "Update pipi from GitHub and rebuild; `/update pi` merges pi's newest release into pipi",
 		handler: async (args, ctx) => {
+			// Controlling another PC's chat: it updates that PC's pipi instead.
+			if (await forwardToRemote(ctx, "update", args.trim())) return;
 			const root = findCheckout();
 			if (!root) {
 				ctx.ui.notify("Could not find the pipi checkout this pipi runs from.", "error");
 				return;
 			}
 			if (args.trim().toLowerCase() === "pi") await updateFromPi(root, ctx);
-			else await updatePipi(root, ctx);
+			else await updatePipi(root, (text, level) => ctx.ui.notify(text, level));
 		},
 	});
 }
 
 /** The pipi checkout this process runs from: the first parent of the entry script holding the build script. */
-function findCheckout(): string | undefined {
+export function findCheckout(): string | undefined {
 	let dir = dirname(process.argv[1] ?? "");
 	for (let i = 0; i < 8; i++) {
 		if (existsSync(join(dir, "scripts", "pipi-build.mjs"))) return dir;
@@ -69,31 +75,31 @@ function git(root: string, args: string[]): Promise<{ ok: boolean; out: string }
 	return run("git", ["-C", root, ...args], root);
 }
 
-async function updatePipi(root: string, ctx: ExtensionCommandContext): Promise<void> {
+/** Pulls and rebuilds; "updated" when a new build is ready for a restart. */
+export async function updatePipi(root: string, report: Report): Promise<"updated" | "current" | "failed"> {
 	const before = (await git(root, ["rev-parse", "HEAD"])).out;
 	const pull = await git(root, ["pull", "--ff-only"]);
 	if (!pull.ok) {
-		ctx.ui.notify(`git pull failed:\n${pull.out}`, "error");
-		return;
+		report(`git pull failed:\n${pull.out}`, "error");
+		return "failed";
 	}
 	const after = (await git(root, ["rev-parse", "HEAD"])).out;
 	if (before === after) {
-		ctx.ui.notify("pipi is already up to date.", "info");
-		return;
+		report("pipi is already up to date.", "info");
+		return "current";
 	}
 	const changed = (await git(root, ["diff", "--name-only", before, after])).out.split("\n");
-	if (!(await installIfNeeded(root, changed, ctx))) return;
+	if (!(await installIfNeeded(root, changed, report))) return "failed";
 	// Only coding-agent changed (pipi's own code lives there): rebuilding that package alone takes ~10 s
 	// instead of ~30 s for every package.
 	const onlyCodingAgent = changed.every(
 		(file) => file.startsWith("packages/coding-agent/") || !file.startsWith("packages/"),
 	);
-	ctx.ui.notify(`Updated ${before.slice(0, 7)} -> ${after.slice(0, 7)}. Rebuilding...`, "info");
-	if (!(await build(root, onlyCodingAgent ? ["build", "packages/coding-agent"] : ["build:offline"], ctx))) return;
-	ctx.ui.notify(
-		"pipi updated. Quit and start pipi again to use the new version (pipi -c continues this chat).",
-		"info",
-	);
+	report(`Updated ${before.slice(0, 7)} -> ${after.slice(0, 7)}. Rebuilding...`, "info");
+	if (!(await build(root, onlyCodingAgent ? ["build", "packages/coding-agent"] : ["build:offline"], report)))
+		return "failed";
+	report("pipi updated. Quit and start pipi again to use the new version (pipi -c continues this chat).", "info");
+	return "updated";
 }
 
 async function updateFromPi(root: string, ctx: ExtensionCommandContext): Promise<void> {
@@ -149,7 +155,7 @@ async function updateFromPi(root: string, ctx: ExtensionCommandContext): Promise
 	}
 
 	const changed = (await git(root, ["diff", "--name-only", "ORIG_HEAD", "HEAD"])).out.split("\n");
-	if (!(await installIfNeeded(root, changed, ctx))) return;
+	if (!(await installIfNeeded(root, changed, (text, level) => ctx.ui.notify(text, level)))) return;
 	ctx.ui.notify("Refreshing the model list...", "info");
 	const models = await run(
 		process.execPath,
@@ -161,7 +167,7 @@ async function updateFromPi(root: string, ctx: ExtensionCommandContext): Promise
 		return;
 	}
 	ctx.ui.notify(`Merged ${newest}. Rebuilding every package (about 30 s)...`, "info");
-	if (!(await build(root, ["build:offline"], ctx))) {
+	if (!(await build(root, ["build:offline"], (text, level) => ctx.ui.notify(text, level)))) {
 		ctx.ui.notify("To undo the merge: git reset --hard ORIG_HEAD (in the pipi folder).", "warning");
 		return;
 	}
@@ -177,18 +183,18 @@ async function updateFromPi(root: string, ctx: ExtensionCommandContext): Promise
 }
 
 /** Runs bun install when a package manifest or the lockfile changed; false when it failed. */
-async function installIfNeeded(root: string, changed: string[], ctx: ExtensionCommandContext): Promise<boolean> {
+async function installIfNeeded(root: string, changed: string[], report: Report): Promise<boolean> {
 	if (!changed.some((file) => file === "bun.lock" || file === "package.json" || file.endsWith("/package.json"))) {
 		return true;
 	}
-	ctx.ui.notify("Dependencies changed: running bun install...", "info");
+	report("Dependencies changed: running bun install...", "info");
 	const install = await run("bun", ["install"], root, true);
-	if (!install.ok) ctx.ui.notify(`bun install failed:\n${install.out.slice(-1500)}`, "error");
+	if (!install.ok) report(`bun install failed:\n${install.out.slice(-1500)}`, "error");
 	return install.ok;
 }
 
-async function build(root: string, args: string[], ctx: ExtensionCommandContext): Promise<boolean> {
+async function build(root: string, args: string[], report: Report): Promise<boolean> {
 	const result = await run(process.execPath, [join(root, "scripts", "pipi-build.mjs"), ...args], root);
-	if (!result.ok) ctx.ui.notify(`Build failed:\n${result.out.slice(-1500)}`, "error");
+	if (!result.ok) report(`Build failed:\n${result.out.slice(-1500)}`, "error");
 	return result.ok;
 }

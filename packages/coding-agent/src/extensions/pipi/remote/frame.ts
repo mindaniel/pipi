@@ -9,7 +9,7 @@ import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from "node:cr
 import { gunzipSync, gzipSync } from "node:zlib";
 
 /** What an attached PC may ask. Nothing else is accepted: no shell, no paths. */
-export type Action = "prompt" | "stop" | "history";
+export type Action = "prompt" | "stop" | "history" | "update";
 
 export interface Request {
 	/** Random id; the host runs each id once. */

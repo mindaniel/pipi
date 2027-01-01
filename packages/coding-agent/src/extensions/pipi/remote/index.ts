@@ -6,6 +6,7 @@ import { Container, Markdown, Text } from "@earendil-works/pi-tui";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "../../../core/extensions/types.ts";
 import { UserMessageComponent } from "../../../modes/interactive/components/user-message.ts";
 import { getMarkdownTheme } from "../../../modes/interactive/theme/theme.ts";
+import { controlling, getControlling, setControlling } from "./control-state.ts";
 import { RemoteController, type TurnView } from "./controller.ts";
 import { boardKey, randomId, type Turn } from "./frame.ts";
 import { RemoteHost } from "./host.ts";
@@ -18,7 +19,6 @@ const REPLY = "remote-reply";
 
 // Kept across /new and /resume, which load the extension again for the new session.
 let host: RemoteHost | undefined;
-let controller: { control: RemoteController; sessionId: string; name: string } | undefined;
 
 export function registerRemote(pi: ExtensionAPI): void {
 	pi.registerFlag("remote", { description: "Share this chat for /remote on another PC", type: "boolean" });
@@ -50,20 +50,22 @@ export function registerRemote(pi: ExtensionAPI): void {
 		if (event.reason === "quit" || event.reason === "reload") {
 			await host?.stop();
 			host = undefined;
-			await controller?.control.stop();
-			controller = undefined;
+			await getControlling()?.control.stop();
+			setControlling(undefined);
 			return;
 		}
 		if (host) host.ctx = undefined;
 		// Leaving the controlled view (/new, /resume) ends the control; its messages stay in that session.
-		if (controller) {
-			await controller.control.stop();
-			controller = undefined;
+		const leaving = getControlling();
+		if (leaving) {
+			await leaving.control.stop();
+			setControlling(undefined);
 		}
 	});
 	pi.on("input", async (event, ctx) => {
-		if (controlling(ctx) && controller) {
-			const control = controller.control;
+		const current = getControlling();
+		if (current && controlling(ctx)) {
+			const control = current.control;
 			const text = event.text.trim();
 			const stop = /^\/stop$/i.test(text);
 			if (text) {
@@ -88,11 +90,6 @@ export function registerRemote(pi: ExtensionAPI): void {
 		description: "Share this chat with another PC, or control a chat shared there (Telegram bot)",
 		handler: async (_args, ctx) => remoteMenu(pi, ctx),
 	});
-}
-
-/** True when this window shows the chat controlled on another PC. */
-function controlling(ctx: ExtensionContext): boolean {
-	return !!controller && ctx.sessionManager.getSessionId() === controller.sessionId;
 }
 
 function mailbox(): Mailbox | undefined {
@@ -120,6 +117,7 @@ async function remoteMenu(pi: ExtensionAPI, ctx: ExtensionCommandContext): Promi
 	}
 	const SHARE = host ? "Stop sharing this chat" : "Share this chat";
 	const CONTROL = "Control another chat";
+	const controller = getControlling();
 	const STOP_TURN = controller ? `Stop the turn running on ${controller.name}` : "";
 	const LEAVE = controller ? `Stop controlling ${controller.name}` : "";
 	const options = [controller ? "" : SHARE, CONTROL, STOP_TURN, LEAVE, TOKEN].filter(Boolean);
@@ -135,7 +133,7 @@ async function remoteMenu(pi: ExtensionAPI, ctx: ExtensionCommandContext): Promi
 	else if (picked === STOP_TURN && controller) void controller.control.ask("stop");
 	else if (picked === LEAVE && controller) {
 		await controller.control.stop();
-		controller = undefined;
+		setControlling(undefined);
 		ctx.ui.setWidget(LIVE_WIDGET, undefined);
 		ctx.ui.notify("Stopped controlling. This window is yours again (/new for a fresh chat).", "info");
 	} else if (picked === TOKEN && (await setupBot(ctx))) ctx.ui.notify("Bot token saved.", "info");
@@ -163,8 +161,8 @@ async function control(ctx: ExtensionCommandContext): Promise<void> {
 	if (!chosen) return;
 	const [hostId, slot] = chosen;
 
-	await controller?.control.stop();
-	controller = undefined;
+	await getControlling()?.control.stop();
+	setControlling(undefined);
 	if (host) {
 		// One job per window: the shared chat would be replaced by the controlled one.
 		await host.stop();
@@ -211,7 +209,7 @@ async function control(ctx: ExtensionCommandContext): Promise<void> {
 				trouble: (message) => view.ui.setStatus("remote", `remote: ${message}`),
 			};
 			const control = new RemoteController(box, deviceId, hostId, turnView);
-			controller = { control, sessionId: view.sessionManager.getSessionId(), name: slot.name };
+			setControlling({ control, sessionId: view.sessionManager.getSessionId(), name: slot.name });
 			void control.run();
 			view.ui.setWidget(LIVE_WIDGET, [`Connecting to ${slot.name}…`]);
 			const history = await control.ask("history");
