@@ -8,7 +8,7 @@ pipi is a fork of [pi](https://github.com/earendil-works/pi) (based on v1.12.0) 
 pipi
 ```
 
-`C:\Users\quang\.local\bin\pipi.cmd` (on the Windows PATH) runs the built bundle (`packages/coding-agent/dist/bundle/cli.js`). Pick a model with `/model`.
+`%USERPROFILE%\.local\bin\pipi.cmd` (on the Windows PATH) runs the built bundle (`packages/coding-agent/dist/bundle/cli.js`). Pick a model with `/model`.
 
 ## What pipi adds
 

@@ -6,7 +6,7 @@ pipi is not on npm. You install it by cloning this repo and building it, and you
 
 ## Install
 
-You need **git**, **Node.js 22.19 or newer** and **bun**. This repo is private, so sign in to GitHub first (`gh auth login`, or a git credential helper).
+You need **git**, **Node.js 22.19 or newer** and **bun**.
 
 ### With admin rights
 
