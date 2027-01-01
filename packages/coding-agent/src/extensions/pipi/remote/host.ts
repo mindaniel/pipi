@@ -6,11 +6,16 @@
 // and writes again. An attached PC's requests sit in its slot until this window's results for them show up.
 
 import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import os from "node:os";
+import path from "node:path";
+import type { ImageContent } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "../../../core/extensions/types.ts";
 import { findCheckout, updatePipi } from "../update.ts";
+import { dropFile, fetchFile, mimeOf, saveUnique, sendFile } from "./files.ts";
 import {
 	type Board,
+	type FileRef,
 	type HostSlot,
 	type PhoneSlot,
 	prune,
@@ -21,7 +26,7 @@ import {
 } from "./frame.ts";
 import type { Mailbox } from "./mailbox.ts";
 import { answerPick, type PhoneEvent, readPhone, sendPhone, sendPicker, showTyping } from "./phone.ts";
-import { SeenStore } from "./store.ts";
+import { pipiDir, SeenStore } from "./store.ts";
 import { readTranscript } from "./transcript.ts";
 
 const ACTIVE_POLL_MS = 500;
@@ -40,6 +45,19 @@ const KEEP_TURNS = 3;
 const TURN_TEXT_MAX = 20_000;
 /** Time for the update's result to reach the board before the window restarts. */
 const RESTART_AFTER_MS = 4000;
+/** Pictures larger than this go as a file path only, not as an image for the model. */
+const IMAGE_MAX = 5 * 1024 * 1024;
+/** send_file refuses larger files: each 19 MB piece is a message, and the other side downloads them all. */
+const SEND_MAX = 200 * 1024 * 1024;
+/** Telegram takes documents up to 50 MB from a bot. */
+const TELEGRAM_DOC_MAX = 50 * 1024 * 1024;
+
+export function sizeText(bytes: number): string {
+	if (bytes < 1024) return `${bytes} B`;
+	if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+	return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
 /** The phone's requests go through the same path as a PC's, under this device id. */
 const PHONE = "phone";
 /** The window reading the phone refreshes its claim this often; silent twice as long, another takes over. */
@@ -316,14 +334,16 @@ export class RemoteHost {
 		switch (request.m) {
 			case "prompt": {
 				const text = (request.b ?? "").trim();
-				if (!text || !this.ctx) {
-					this.reply(deviceId, request.k, text ? 503 : 400, "Not sent; try again.");
+				const files = request.f ?? [];
+				if ((!text && !files.length) || !this.ctx) {
+					this.reply(deviceId, request.k, text || files.length ? 503 : 400, "Not sent; try again.");
 					return;
 				}
-				this.senders.push({ name, text });
-				if (this.ctx.isIdle()) this.pi.sendUserMessage(text);
-				else this.pi.sendUserMessage(text, { deliverAs: "followUp" });
-				this.reply(deviceId, request.k, 200);
+				if (files.length) void this.promptWithFiles(deviceId, name, request.k, text, files);
+				else {
+					this.prompt(name, text);
+					this.reply(deviceId, request.k, 200);
+				}
 				return;
 			}
 			case "stop":
@@ -343,6 +363,83 @@ export class RemoteHost {
 			default:
 				this.reply(deviceId, request.k, 400, "Unknown action.");
 		}
+	}
+
+	private prompt(name: string, text: string, images: ImageContent[] = []): void {
+		if (!this.ctx) return;
+		this.senders.push({ name, text });
+		const content = images.length ? [{ type: "text" as const, text }, ...images] : text;
+		if (this.ctx.isIdle()) this.pi.sendUserMessage(content);
+		else this.pi.sendUserMessage(content, { deliverAs: "followUp" });
+	}
+
+	/**
+	 * A prompt with files: they are fetched and saved under ~/.pipi/uploads/<date>/, the prompt names their paths,
+	 * and pictures also go to the model as images when it reads images.
+	 */
+	private async promptWithFiles(
+		deviceId: string,
+		name: string,
+		k: string,
+		text: string,
+		files: FileRef[],
+	): Promise<void> {
+		const { tg, chatId, key } = this.mailbox;
+		const dir = path.join(pipiDir(), "uploads", new Date().toISOString().slice(0, 10));
+		const lines: string[] = [];
+		const images: ImageContent[] = [];
+		const readsImages = this.ctx?.model?.input.includes("image") ?? false;
+		try {
+			for (const ref of files.slice(0, 10)) {
+				const data = await fetchFile(tg, key, ref);
+				const saved = saveUnique(dir, ref.name, data);
+				await dropFile(tg, chatId, ref);
+				lines.push(`- ${saved} (${sizeText(ref.size)})`);
+				if (readsImages && ref.mime.startsWith("image/") && ref.size <= IMAGE_MAX)
+					images.push({ type: "image", data: data.toString("base64"), mimeType: ref.mime });
+			}
+		} catch (error) {
+			this.reply(
+				deviceId,
+				k,
+				502,
+				`Could not fetch the files: ${error instanceof Error ? error.message : String(error)}`,
+			);
+			return;
+		}
+		const note = `[Files sent from ${name}, saved at:\n${lines.join("\n")}]`;
+		this.prompt(name, text ? `${text}\n\n${note}` : note, images);
+		this.reply(deviceId, k, 200);
+	}
+
+	/**
+	 * send_file: puts a file in the chat for the controlling PCs and the phone page (on the live turn), and as a
+	 * plain document for the Telegram chat when the phone is in use there.
+	 */
+	async sendFile(file: string): Promise<string> {
+		const data = readFileSync(file);
+		if (data.length > SEND_MAX)
+			throw new Error(`${file} is ${sizeText(data.length)}; the limit is ${sizeText(SEND_MAX)}.`);
+		const { tg, chatId, key } = this.mailbox;
+		const name = path.basename(file);
+		const mime = mimeOf(name);
+		const ref = await sendFile(tg, chatId, key, { name, mime, data });
+		const turn = this.turns.at(-1);
+		if (turn) {
+			turn.files = [...(turn.files ?? []), ref];
+			this.dirty = true;
+		}
+		if (
+			this.phone?.to === this.id &&
+			this.now() - this.phoneActiveAt < PHONE_ACTIVE_MS &&
+			data.length <= TELEGRAM_DOC_MAX
+		) {
+			const form = new FormData();
+			form.set("chat_id", String(chatId));
+			form.set("document", new Blob([new Uint8Array(data)]), name);
+			await tg.call("sendDocument", form).catch(() => undefined);
+		}
+		return `Sent ${name} (${sizeText(data.length)}).`;
 	}
 
 	/** /update sent from a controlling PC: pull and rebuild this pipi, then restart into the new build. */

@@ -1,9 +1,10 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RemoteController, type TurnView } from "./controller.ts";
-import { boardKey, emptyBoard, openBoard, sealBoard } from "./frame.ts";
+import { fetchFile, PIECE_MAX, safeName, sendFile } from "./files.ts";
+import { boardKey, emptyBoard, openBoard, sealBoard, type Turn } from "./frame.ts";
 import { RemoteHost } from "./host.ts";
 import { Mailbox, Telegram } from "./mailbox.ts";
 import { readBeacon, saveBeacon } from "./phone.ts";
@@ -33,6 +34,11 @@ function fakeTelegram() {
 	let updates: { update_id: number; message?: unknown; callback_query?: unknown }[] = [];
 	let updateId = 100;
 	const sent: { text: string; buttons?: string[] }[] = [];
+	const messages = new Map<
+		number,
+		{ message_id: number; caption: string; document: { file_id: string; file_unique_id: string } }
+	>();
+	const deleted: number[] = [];
 	let shortDescription = "";
 	const store = (bytes: Buffer) => {
 		const id = `f${nextId++}`;
@@ -61,10 +67,15 @@ function fakeTelegram() {
 				return ok({ id: 1, pinned_message: pinned && structuredClone(pinned) });
 			case "sendDocument": {
 				const document = store(Buffer.from(await blobs.document.arrayBuffer()));
-				pinned = { message_id: nextId++, caption: String(params.caption), document };
-				return ok({ message_id: pinned.message_id });
+				const message = { message_id: nextId++, caption: String(params.caption ?? ""), document };
+				messages.set(message.message_id, message);
+				return ok({ message_id: message.message_id, document });
 			}
 			case "pinChatMessage":
+				pinned = messages.get(Number(params.message_id));
+				return ok(true);
+			case "deleteMessage":
+				deleted.push(Number(params.message_id));
 				return ok(true);
 			case "editMessageCaption":
 				if (!pinned)
@@ -112,6 +123,8 @@ function fakeTelegram() {
 		impl,
 		calls,
 		sent,
+		deleted,
+		files,
 		pinned: () => pinned,
 		/** A message typed in a chat (1 is the owner's). */
 		type: (text: string, chatId = 1) =>
@@ -127,17 +140,25 @@ function fakeWindow() {
 	const sent: string[] = [];
 	const ctx = {
 		cwd: "C:/work",
-		model: { provider: "p", id: "m" },
+		model: { provider: "p", id: "m", input: ["text", "image"] },
 		isIdle: () => idle,
 		abort: vi.fn(),
 		sessionManager: { getSessionFile: () => undefined },
 		ui: { setStatus: () => {}, notify: () => {} },
 	};
-	const pi = { getSessionName: () => "chat", sendUserMessage: (text: string) => sent.push(text) };
+	const content: unknown[] = [];
+	const pi = {
+		getSessionName: () => "chat",
+		sendUserMessage: (message: unknown) => {
+			content.push(message);
+			sent.push(typeof message === "string" ? message : ((message as { text?: string }[])[0]?.text ?? ""));
+		},
+	};
 	return {
 		ctx,
 		pi,
 		sent,
+		content,
 		setIdle: (value: boolean) => {
 			idle = value;
 		},
@@ -385,5 +406,89 @@ describe("chat history", () => {
 		expect(entries[1].text).toContain("`bash` ls");
 		expect(entries[1].text).toContain("Two files.");
 		expect(entries[1].text).not.toContain("hidden");
+	});
+});
+
+describe("files", () => {
+	function setup() {
+		const tg = fakeTelegram();
+		const mailbox = () => new Mailbox(new Telegram("TOKEN", tg.impl), 1, boardKey("TOKEN"));
+		const w = fakeWindow();
+		const h = new RemoteHost(w.pi as never, w.ctx as never, mailbox());
+		const turns: Turn[] = [];
+		const view: TurnView = {
+			started: () => {},
+			progress: () => {},
+			finished: (t) => turns.push(t),
+			trouble: () => {},
+		};
+		const pc = new RemoteController(mailbox(), "pc", h.id, view);
+		pc.showing = true;
+		let clock = Date.now();
+		const round = async () => {
+			clock += 1500;
+			vi.setSystemTime(clock);
+			await h.tick();
+			await pc.tick(clock);
+		};
+		return { tg, w, h, pc, turns, round };
+	}
+
+	it("a file sent with a prompt is saved for the agent, named in the prompt, and removed from the chat", async () => {
+		const { tg, w, pc, round } = setup();
+		for (let i = 0; i < 2; i++) await round();
+		const ref = await sendFile(pc.box.tg, 1, pc.box.key, {
+			name: "notes.txt",
+			mime: "text/plain",
+			data: Buffer.from("hello file"),
+		});
+		const asked = pc.ask("prompt", "read this", [ref]);
+		for (let i = 0; i < 4; i++) await round();
+		await expect(asked).resolves.toMatchObject({ s: 200 });
+		expect(w.sent[0]).toMatch(/^read this\n\n\[Files sent from .*notes\.txt \(10 B\)\]$/s);
+		const dir = path.join(home, "uploads", new Date().toISOString().slice(0, 10));
+		expect(readFileSync(path.join(dir, readdirSync(dir)[0]), "utf8")).toBe("hello file");
+		expect(tg.deleted).toEqual(ref.parts.map((p) => p.m));
+	});
+
+	it("a picture also goes to a model that reads images", async () => {
+		const { w, pc, round } = setup();
+		for (let i = 0; i < 2; i++) await round();
+		const ref = await sendFile(pc.box.tg, 1, pc.box.key, {
+			name: "shot.png",
+			mime: "image/png",
+			data: Buffer.from([1, 2, 3]),
+		});
+		const asked = pc.ask("prompt", "", [ref]);
+		for (let i = 0; i < 4; i++) await round();
+		await expect(asked).resolves.toMatchObject({ s: 200 });
+		expect(w.content[0]).toEqual([
+			{ type: "text", text: expect.stringContaining("shot.png") },
+			{ type: "image", data: Buffer.from([1, 2, 3]).toString("base64"), mimeType: "image/png" },
+		]);
+	});
+
+	it("send_file puts the file on the turn, sealed, and a controlling PC gets the same bytes", async () => {
+		const { tg, h, pc, turns, round } = setup();
+		for (let i = 0; i < 2; i++) await round();
+		const file = path.join(home, "report.bin");
+		// Over one piece: two messages.
+		const data = Buffer.alloc(PIECE_MAX + 1000, 7);
+		writeFileSync(file, data);
+		h.onInput("make the report");
+		expect(await h.sendFile(file)).toMatch(/^Sent report\.bin/);
+		h.onAgentEnd();
+		for (let i = 0; i < 3; i++) await round();
+		const ref = turns[0]?.files?.[0];
+		expect(ref?.parts).toHaveLength(2);
+		// What the chat holds is sealed, not the file.
+		expect([...tg.files.values()].some((stored) => stored.subarray(0, 64).equals(data.subarray(0, 64)))).toBe(false);
+		expect((await fetchFile(pc.box.tg, pc.box.key, ref as never)).equals(data)).toBe(true);
+	});
+
+	it("saves under a plain name only", () => {
+		expect(safeName("../../etc/passwd")).toBe("passwd");
+		expect(safeName("C:\\x\\a:b?.txt")).toBe("a_b_.txt");
+		expect(safeName("..")).toBe("file");
 	});
 });

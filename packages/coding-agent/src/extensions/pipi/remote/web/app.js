@@ -152,6 +152,40 @@ async function gzip(bytes, how) {
 	return new Uint8Array(await new Response(stream).arrayBuffer());
 }
 
+// ---- files (remote/files.ts): sealed pieces of at most 19 MB, each its own document message ----
+
+const PIECE_MAX = 19 * 1024 * 1024;
+
+function sizeText(bytes) {
+	if (bytes < 1024) return `${bytes} B`;
+	if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+	return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
+/** Uploads a picked file, sealed, in pieces; the returned reference goes with the prompt. */
+async function sendFile(file, progress) {
+	const data = new Uint8Array(await file.arrayBuffer());
+	const parts = [];
+	for (let start = 0; start < data.length || start === 0; start += PIECE_MAX) {
+		progress(`Uploading ${file.name} (${sizeText(Math.min(start + PIECE_MAX, data.length))} of ${sizeText(data.length)})…`);
+		const form = new FormData();
+		form.set("chat_id", String(store.chatId));
+		form.set("disable_notification", "true");
+		form.set("document", new Blob([await seal(data.subarray(start, start + PIECE_MAX), "f")]), `${randomId(4)}.bin`);
+		const sent = await tg("sendDocument", {}, form);
+		parts.push({ id: sent.document.file_id, m: sent.message_id });
+		if (data.length === 0) break;
+	}
+	return { name: file.name, size: data.length, mime: file.type || "application/octet-stream", parts };
+}
+
+/** Downloads and opens a file the agent sent. */
+async function fetchFile(ref) {
+	const pieces = [];
+	for (const part of ref.parts) pieces.push(await open(await download(part.id), "f"));
+	return new Blob(pieces, { type: ref.mime });
+}
+
 /** The chat id a PC left in the bot's short description (remote/phone.ts). */
 async function findChat() {
 	const { short_description: text = "" } = await tg("getMyShortDescription");
@@ -242,8 +276,8 @@ const control = {
 		this.open.clear();
 	},
 
-	ask(m, b) {
-		const request = { k: randomId(), t: Date.now(), m, ...(b === undefined ? {} : { b }) };
+	ask(m, b, f) {
+		const request = { k: randomId(), t: Date.now(), m, ...(b === undefined ? {} : { b }), ...(f ? { f } : {}) };
 		this.changed = true;
 		wake();
 		return new Promise((resolve) => this.open.set(request.k, { request, resolve }));
@@ -403,6 +437,16 @@ function markdown(text) {
 	return out.join("");
 }
 
+/** The agent's files as buttons; a tap downloads, opens and saves the file. */
+function filesHtml(files) {
+	if (!files?.length) return "";
+	return `<div class="files">${files
+		.map((f, i) => `<button class="chip" data-file="${i}">⬇ ${esc(f.name)} <span class="size">${sizeText(f.size)}</span></button>`)
+		.join("")}</div>`;
+}
+
+const fileRefs = new WeakMap();
+
 function stepsHtml(tools) {
 	if (!tools.length) return "";
 	const items = tools.map((t) => `<li>${esc(t)}</li>`).join("");
@@ -462,9 +506,36 @@ function showTurn(turn) {
 	}
 	const status = turn.done ? "" : stageText(turn);
 	el.innerHTML =
+		filesHtml(turn.files) +
 		stepsHtml(turn.tools) + markdown(turn.text || (turn.done ? "(no text)" : "")) + (status ? `<div class="status">${esc(status)}</div>` : "");
+	fileRefs.set(el, turn.files ?? []);
 	scrollDown();
 }
+
+$("messages").addEventListener("click", async (event) => {
+	const button = event.target.closest("[data-file]");
+	if (!button) return;
+	const ref = fileRefs.get(button.closest(".msg"))?.[Number(button.dataset.file)];
+	if (!ref) return;
+	const label = button.innerHTML;
+	button.textContent = `Downloading ${ref.name}…`;
+	try {
+		const blob = await fetchFile(ref);
+		const url = URL.createObjectURL(blob);
+		if (ref.mime.startsWith("image/")) {
+			const img = document.createElement("img");
+			img.src = url;
+			button.replaceWith(img);
+		} else button.innerHTML = label;
+		const a = document.createElement("a");
+		a.href = url;
+		a.download = ref.name;
+		a.click();
+	} catch (error) {
+		button.innerHTML = label;
+		setStatus(`Could not download ${ref.name}: ${error.message}`);
+	}
+});
 
 function showBusy(host) {
 	$("stop").hidden = !host.busy;
@@ -561,14 +632,54 @@ $("setup-form").onsubmit = async (event) => {
 	}
 };
 
-$("send-form").onsubmit = (event) => {
+let picked = [];
+
+function showPicked() {
+	$("attached").hidden = !picked.length;
+	$("attached").replaceChildren(
+		...picked.map((file, i) => {
+			const chip = document.createElement("button");
+			chip.type = "button";
+			chip.className = "chip";
+			chip.innerHTML = `${esc(file.name)} <span class="size">${sizeText(file.size)} ✕</span>`;
+			chip.onclick = () => {
+				picked.splice(i, 1);
+				showPicked();
+			};
+			return chip;
+		}),
+	);
+}
+
+$("attach").onclick = () => $("file-input").click();
+$("file-input").onchange = () => {
+	picked = [...picked, ...$("file-input").files];
+	$("file-input").value = "";
+	showPicked();
+};
+
+$("send-form").onsubmit = async (event) => {
 	event.preventDefault();
 	const text = $("input").value.trim();
-	if (!text || !control.to) return;
+	if ((!text && !picked.length) || !control.to) return;
+	const files = picked;
+	picked = [];
+	showPicked();
 	$("input").value = "";
 	$("input").style.height = "";
+	const refs = [];
+	try {
+		for (const file of files) refs.push(await sendFile(file, setStatus));
+	} catch (error) {
+		setStatus(`Not sent: ${error.message}`);
+		$("input").value = text;
+		picked = files;
+		showPicked();
+		return;
+	}
 	setStatus("Sending…");
-	void control.ask("prompt", text).then((r) => setStatus(r.s === 200 ? "" : `Not sent: ${r.b ?? r.s}`));
+	const r = await control.ask("prompt", text, refs.length ? refs : undefined);
+	setStatus(r.s === 200 ? "" : `Not sent: ${r.b ?? r.s}`);
 };
 
 $("input").addEventListener("input", (event) => {

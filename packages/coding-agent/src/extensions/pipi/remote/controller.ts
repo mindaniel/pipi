@@ -2,7 +2,16 @@
 // requests until that window's results show up, and that window's turns are handed to a view as they change.
 
 import os from "node:os";
-import { type Action, type Board, type HostSlot, prune, type Request, randomId, type Turn } from "./frame.ts";
+import {
+	type Action,
+	type Board,
+	type FileRef,
+	type HostSlot,
+	prune,
+	type Request,
+	randomId,
+	type Turn,
+} from "./frame.ts";
 import type { Mailbox } from "./mailbox.ts";
 
 const ACTIVE_POLL_MS = 500;
@@ -53,8 +62,14 @@ export class RemoteController {
 	}
 
 	/** Sends one action and waits for the shared window's result. */
-	ask(m: Action, b?: string): Promise<{ s: number; b?: string }> {
-		const request: Request = { k: randomId(), t: Date.now(), m, ...(b === undefined ? {} : { b }) };
+	ask(m: Action, b?: string, f?: FileRef[]): Promise<{ s: number; b?: string }> {
+		const request: Request = {
+			k: randomId(),
+			t: Date.now(),
+			m,
+			...(b === undefined ? {} : { b }),
+			...(f ? { f } : {}),
+		};
 		this.changed = true;
 		return new Promise((resolve) => this.open.set(request.k, { request, resolve }));
 	}
@@ -82,6 +97,11 @@ export class RemoteController {
 			}
 			await sleep(this.busy || this.open.size ? ACTIVE_POLL_MS : IDLE_POLL_MS);
 		}
+	}
+
+	/** The mailbox, for sending and fetching files. */
+	get box(): Mailbox {
+		return this.mailbox;
 	}
 
 	/** The shared window's slot, as last read. */

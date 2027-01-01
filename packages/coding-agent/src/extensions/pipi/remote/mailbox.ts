@@ -106,7 +106,8 @@ export class Telegram {
 export class Mailbox {
 	readonly tg: Telegram;
 	readonly chatId: number;
-	private readonly key: Buffer;
+	/** The board key; files are sealed with it too. */
+	readonly key: Buffer;
 	private messageId: number | undefined;
 	private lastSignature = "";
 	/** The board as last read or written. */

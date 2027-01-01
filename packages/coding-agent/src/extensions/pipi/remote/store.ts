@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { seal, unseal } from "../web/secrets.ts";
 
-function pipiDir(): string {
+export function pipiDir(): string {
 	return process.env.PIPI_DIR?.trim() || path.join(os.homedir(), ".pipi");
 }
 

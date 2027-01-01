@@ -11,6 +11,15 @@ import { gunzipSync, gzipSync } from "node:zlib";
 /** What an attached PC may ask. Nothing else is accepted: no shell, no paths. */
 export type Action = "prompt" | "stop" | "history" | "update";
 
+/** A file sent through the chat (files.ts): its name and the messages holding its sealed pieces. */
+export interface FileRef {
+	name: string;
+	size: number;
+	mime: string;
+	/** Telegram file id and message id of each piece, in order. */
+	parts: { id: string; m: number }[];
+}
+
 export interface Request {
 	/** Random id; the host runs each id once. */
 	k: string;
@@ -18,6 +27,8 @@ export interface Request {
 	t: number;
 	m: Action;
 	b?: string;
+	/** Files sent with a prompt. */
+	f?: FileRef[];
 }
 
 export interface Result {
@@ -37,6 +48,8 @@ export interface Turn {
 	text: string;
 	tools: string[];
 	done: boolean;
+	/** Files the agent sent (send_file). */
+	files?: FileRef[];
 	/** What the agent is doing now, while not done. */
 	stage?: "thinking" | "writing" | "tool";
 }

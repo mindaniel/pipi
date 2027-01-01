@@ -2,13 +2,18 @@
 // same window: you type as usual, its messages show as usual. Both PCs only need the same Telegram bot token;
 // `pipi --remote` shares the window at start.
 
+import { readFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { Container, Markdown, Text } from "@earendil-works/pi-tui";
+import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "../../../core/extensions/types.ts";
 import { UserMessageComponent } from "../../../modes/interactive/components/user-message.ts";
 import { getMarkdownTheme } from "../../../modes/interactive/theme/theme.ts";
 import { controlling, getControlling, setControlling } from "./control-state.ts";
 import { RemoteController, type TurnView } from "./controller.ts";
-import { boardKey, randomId, type Turn } from "./frame.ts";
+import { fetchFile, mimeOf, saveUnique, sendFile } from "./files.ts";
+import { boardKey, type FileRef, randomId, type Turn } from "./frame.ts";
 import { RemoteHost } from "./host.ts";
 import { Mailbox, Telegram } from "./mailbox.ts";
 import { readBeacon, saveBeacon } from "./phone.ts";
@@ -16,6 +21,9 @@ import { loadBot, readRemote, saveBot, writeRemote } from "./store.ts";
 
 const LIVE_WIDGET = "remote-live";
 const QR_WIDGET = "remote-qr";
+const SEND_FILE = "send_file";
+/** Files the controlled chat sends land here. */
+const DOWNLOADS = path.join(os.homedir(), "Downloads", "pipi-remote");
 const USER = "remote-user";
 const REPLY = "remote-reply";
 
@@ -46,6 +54,7 @@ export function registerRemote(pi: ExtensionAPI): void {
 		if (host) {
 			host.pi = pi;
 			host.ctx = ctx;
+			fileTool(pi, true);
 		} else if (pi.getFlag("remote") === true) share(pi, ctx);
 	});
 	pi.on("session_shutdown", async (event) => {
@@ -88,6 +97,20 @@ export function registerRemote(pi: ExtensionAPI): void {
 	});
 	pi.on("agent_end", async () => host?.onAgentEnd());
 
+	pi.registerTool({
+		name: SEND_FILE,
+		label: SEND_FILE,
+		description:
+			"Send a file from this computer to the user on their phone or other PC (they control this chat remotely). Use it when they ask for a file, or to hand over something they cannot see from there, such as a report or a picture.",
+		parameters: Type.Object({ path: Type.String({ description: "Path of the file to send" }) }),
+		defaultActive: false,
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			if (!host) throw new Error("This chat is not shared (/remote → Share this chat).");
+			const text = await host.sendFile(path.resolve(ctx.cwd, params.path));
+			return { content: [{ type: "text", text }], details: {} };
+		},
+	});
+
 	pi.registerCommand("remote", {
 		description: "Share this chat with another PC, or control a chat shared there (Telegram bot)",
 		handler: async (_args, ctx) => remoteMenu(pi, ctx),
@@ -99,6 +122,12 @@ function mailbox(): Mailbox | undefined {
 	return bot ? new Mailbox(new Telegram(bot.token), bot.chatId, boardKey(bot.token)) : undefined;
 }
 
+/** send_file is offered to the model only while this chat is shared. */
+function fileTool(pi: ExtensionAPI, on: boolean): void {
+	const active = pi.getActiveTools().filter((name) => name !== SEND_FILE);
+	pi.setActiveTools(on ? [...active, SEND_FILE] : active);
+}
+
 function share(pi: ExtensionAPI, ctx: ExtensionContext): void {
 	const box = mailbox();
 	if (!box) {
@@ -107,6 +136,7 @@ function share(pi: ExtensionAPI, ctx: ExtensionContext): void {
 	}
 	host = new RemoteHost(pi, ctx, box);
 	void host.run();
+	fileTool(pi, true);
 	// PCs set up before the chat id was kept in the bot: leave it there now, for the next PC.
 	const key = boardKey(loadBot()?.token ?? "");
 	void readBeacon(box.tg, key)
@@ -127,22 +157,25 @@ async function remoteMenu(pi: ExtensionAPI, ctx: ExtensionCommandContext): Promi
 	const CONTROL = "Control another chat";
 	const QR = "Show the QR code for the phone";
 	const controller = getControlling();
+	const SEND = controller ? `Send a file to ${controller.name}` : "";
 	const STOP_TURN = controller ? `Stop the turn running on ${controller.name}` : "";
 	const LEAVE = controller ? `Stop controlling ${controller.name}` : "";
-	const options = [controller ? "" : SHARE, CONTROL, STOP_TURN, LEAVE, QR, TOKEN].filter(Boolean);
+	const options = [controller ? "" : SHARE, CONTROL, SEND, STOP_TURN, LEAVE, QR, TOKEN].filter(Boolean);
 	const title = controller ? `Controlling ${controller.name}` : host ? "This chat is shared" : "Remote";
 	const picked = await ctx.ui.select(title, options);
 	if (picked === SHARE) {
 		if (host) {
 			await host.stop();
 			host = undefined;
+			fileTool(pi, false);
 			ctx.ui.notify("This chat is no longer shared.", "info");
 		} else {
 			share(pi, ctx);
 			if (host) await showQr(ctx);
 		}
 	} else if (picked === QR) await showQr(ctx);
-	else if (picked === CONTROL) await control(ctx);
+	else if (picked === CONTROL) await control(pi, ctx);
+	else if (picked === SEND && controller) await sendFiles(ctx, controller.control, controller.name);
 	else if (picked === STOP_TURN && controller) void controller.control.ask("stop");
 	else if (picked === LEAVE && controller) {
 		await controller.control.stop();
@@ -152,8 +185,43 @@ async function remoteMenu(pi: ExtensionAPI, ctx: ExtensionCommandContext): Promi
 	} else if (picked === TOKEN && (await setupBot(ctx))) ctx.ui.notify("Bot token saved.", "info");
 }
 
+/** Sends files from this PC to the controlled chat, with an optional message. */
+async function sendFiles(ctx: ExtensionCommandContext, control: RemoteController, name: string): Promise<void> {
+	const typed = (await ctx.ui.input(`File(s) to send to ${name} (paths, separated by ;)`, ""))?.trim();
+	if (!typed) return;
+	const files = typed
+		.split(";")
+		.map((p) => p.trim().replace(/^"|"$/g, ""))
+		.filter(Boolean)
+		.map((p) => path.resolve(ctx.cwd, p));
+	const message = (await ctx.ui.input("Message with them (optional)", ""))?.trim() ?? "";
+	const refs: FileRef[] = [];
+	try {
+		for (const file of files) {
+			ctx.ui.setWidget(LIVE_WIDGET, [`Uploading ${path.basename(file)}…`]);
+			const data = readFileSync(file);
+			const fileName = path.basename(file);
+			refs.push(
+				await sendFile(control.box.tg, control.box.chatId, control.box.key, {
+					name: fileName,
+					mime: mimeOf(fileName),
+					data,
+				}),
+			);
+		}
+	} catch (error) {
+		ctx.ui.setWidget(LIVE_WIDGET, undefined);
+		ctx.ui.notify(`Not sent: ${error instanceof Error ? error.message : String(error)}`, "error");
+		return;
+	}
+	ctx.ui.setWidget(LIVE_WIDGET, [`Sending to ${name}…`]);
+	const result = await control.ask("prompt", message, refs);
+	ctx.ui.setWidget(LIVE_WIDGET, undefined);
+	if (result.s !== 200) ctx.ui.notify(`Not sent: ${result.b ?? result.s}`, "error");
+}
+
 /** Lists the chats shared on the board, opens the picked one in a new local view and connects. */
-async function control(ctx: ExtensionCommandContext): Promise<void> {
+async function control(pi: ExtensionAPI, ctx: ExtensionCommandContext): Promise<void> {
 	const box = mailbox();
 	if (!box) return;
 	try {
@@ -180,6 +248,7 @@ async function control(ctx: ExtensionCommandContext): Promise<void> {
 		// One job per window: the shared chat would be replaced by the controlled one.
 		await host.stop();
 		host = undefined;
+		fileTool(pi, false);
 	}
 	const data = readRemote();
 	const deviceId = data.deviceId ?? randomId(4);
@@ -223,6 +292,13 @@ async function control(ctx: ExtensionCommandContext): Promise<void> {
 						display: true,
 						details: { tools: turn.tools },
 					});
+					for (const ref of turn.files ?? [])
+						void fetchFile(box.tg, box.key, ref)
+							.then((data) => {
+								const saved = saveUnique(DOWNLOADS, ref.name, data);
+								view.ui.notify(`${slot.name} sent ${ref.name}: saved to ${saved}`, "info");
+							})
+							.catch((error: Error) => view.ui.notify(`Could not fetch ${ref.name}: ${error.message}`, "error"));
 				},
 				trouble: (message) => view.ui.setStatus("remote", `remote: ${message}`),
 			};

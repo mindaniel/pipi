@@ -310,3 +310,46 @@ dialog button {
 dialog .danger {
 	color: var(--danger);
 }
+
+#attach {
+	width: 42px;
+	height: 42px;
+	padding: 0;
+	border-radius: 50%;
+	font-size: 24px;
+	line-height: 1;
+}
+
+#attached,
+.files {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 6px;
+	margin-bottom: 6px;
+}
+
+.chip {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	max-width: 100%;
+	font-size: 13px;
+	background: var(--panel);
+	border: 1px solid #ffffff22;
+	border-radius: 10px;
+	padding: 6px 10px;
+	color: var(--text);
+	text-decoration: none;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.chip .size {
+	color: var(--muted);
+}
+
+.files img {
+	max-width: 100%;
+	border-radius: 10px;
+}
