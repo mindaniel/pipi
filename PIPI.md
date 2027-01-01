@@ -24,6 +24,7 @@ pipi
 | `/runbatch` | `/runbatch <prompt file> <folder or files>`; also `prompt`, `add`, `go`, `stop`, `clear`, `fresh N`, `profiles a,b`, `status`. `pipi --runbatch "<prompt> <folder>"` starts one at launch. Replies are saved as `<batch>_reply.txt`. |
 | `/manager on` | Manager mode: delegate to the workers in `~/.pipi/team.json` (falls back to `~/.cline/team.json`). Each worker is its own pipi process on its own provider. |
 | `/phone` | The phone app (https://mindaniel.github.io/minh-mobile/, chats in your GitHub repo). One box to start or stop the bridge, pick the model and folder for new phone chats, and show a QR code to open the app. `/phone on` / `/phone off` skip the box; `pipi --phone` starts it at launch. While it runs, terminal chats of the last 7 days also show on the phone (switch it off in the box). A reply to the chat open in that window runs there; a reply to another chat continues its session file, so reopen it (`/resume`) if it is open elsewhere. |
+| Remote control | Control a pipi window from another PC: `/phone` → Remote control. Set up a **new** Telegram bot once (token from @BotFather, then press Start in it), then Add a device: an 8-digit code, good 24 hours. On the other PC (signed in to GitHub with `gh auth login`) run `pipi attach`, give the repo and code, and say yes in the host window when its 6-digit code shows. The host's reply streams there; type to send, `/stop`, `/status`, `/quit`. `pipi --remote` turns it on at launch; `pipi attach --forget` unpairs. How it works: one pinned message in your chat with the bot, edited in turns by the host and every device (device id at the start of each question), sealed with AES-256-GCM; nothing listens on a port. The phone app keeps using GitHub, so both work at once. |
 | `/llamaserver` | Local llama.cpp: installed, started on port 9931 and updated once a day. `/llamaserver add <path>` lists a `.gguf` file or a folder of them, wherever it is, `/llamaserver remove` takes one off, loading one in `/llama` asks for its context size and thinking level first (`/llamaserver context 64k` changes the size later). pi's own `/llama` picks and downloads models. |
 | `/update` | `git pull`, `bun install` when dependencies changed, rebuild. Restart pipi afterwards. |
 | `/update pi` | Merge pi's newest release into pipi: asks first, stops on a conflict and lists the files, refreshes the model list, rebuilds, then offers to push. |
@@ -31,11 +32,11 @@ pipi
 | `/commandstats` | How often you used each / command, and which you never used (`~/.pipi/command-usage.json`). |
 | Sorted lists | `/settings` entries and the `/` command list are in alphabetical order. |
 
-pipi's own state is in `~/.pipi` (chat pins, raw web logs, runbatch log, workers, phone progress, command usage). Its themes are written to pi's theme folder, `~/.pi/agent/themes`.
+pipi's own state is in `~/.pipi` (chat pins, raw web logs, runbatch log, workers, phone progress, command usage, remote control in `remote.json` with the bot token and key sealed). Its themes are written to pi's theme folder, `~/.pi/agent/themes`.
 
 ## pi files pipi changes
 
-Check these when merging pi updates: `src/extensions/index.ts` (registers pipi), `src/modes/interactive/interactive-mode.ts` (/login choice, command usage, sorted / list), `src/modes/interactive/components/settings-selector.ts` (sorted settings), `.husky/pre-commit` (no npm), `packages/coding-agent/tsconfig.build.json` (test files left out of the build), `README.md` (pipi install steps).
+Check these when merging pi updates: `src/extensions/index.ts` (registers pipi), `src/modes/interactive/interactive-mode.ts` (/login choice, command usage, sorted / list), `src/modes/interactive/components/settings-selector.ts` (sorted settings), `.husky/pre-commit` (no npm), `packages/coding-agent/tsconfig.build.json` (test files left out of the build), `README.md` (pipi install steps), `src/main.ts` (`pipi attach`).
 
 ## Build (no npm)
 
@@ -62,4 +63,4 @@ Each web provider's code is imported on its first request (`web/providers.ts`), 
 
 ## Dropped from clinemin
 
-`/awake`, `/restart` (merged into `/update`), headless browser mode, the Christmas tree, and Telegram (the phone app covers it). The hub daemon is replaced by pi's RPC mode.
+`/awake`, `/restart` (merged into `/update`), headless browser mode, the Christmas tree, and clinemin's Telegram bot (the phone app covers it; Telegram is back only as the remote-control mailbox). The hub daemon is replaced by pi's RPC mode.
