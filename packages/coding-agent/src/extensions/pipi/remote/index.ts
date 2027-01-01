@@ -125,7 +125,7 @@ async function remoteMenu(pi: ExtensionAPI, ctx: ExtensionCommandContext): Promi
 	}
 	const SHARE = host ? "Stop sharing this chat" : "Share this chat";
 	const CONTROL = "Control another chat";
-	const QR = "Show the QR code for the phone (Telegram)";
+	const QR = "Show the QR code for the phone";
 	const controller = getControlling();
 	const STOP_TURN = controller ? `Stop the turn running on ${controller.name}` : "";
 	const LEAVE = controller ? `Stop controlling ${controller.name}` : "";
@@ -246,21 +246,24 @@ async function control(ctx: ExtensionCommandContext): Promise<void> {
 	});
 }
 
+/** The phone page (web/), published on GitHub Pages. */
+const SITE = "https://mindaniel.github.io/minh-mobile/pipi/";
+
 /**
- * A QR code that opens the chat with the bot on the phone; its Start button asks for the list of shared chats.
- * Dark squares on light whatever the theme.
+ * A QR code that opens the phone page already connected: the token rides after "#", which browsers never send
+ * to the site, and the page takes it out of the address at once. Dark squares on light whatever the theme.
  */
 async function showQr(ctx: ExtensionContext): Promise<void> {
-	const botName = readRemote().botName;
-	if (!botName) return;
-	const url = `https://t.me/${botName}?start=chats`;
-	// Loaded only when a code is shown, as before in /phone: the encoder is not needed at start.
+	const bot = loadBot();
+	if (!bot) return;
+	const url = `${SITE}#t=${encodeURIComponent(bot.token)}`;
+	// Loaded only when a code is shown: the encoder is not needed at start.
 	const { renderUnicodeCompact } = await import("uqr");
 	ctx.ui.setWidget(QR_WIDGET, (_tui, theme) => {
 		// Block characters draw in the text colour: dark text (light theme) needs the code inverted.
 		const code = renderUnicodeCompact(url, { border: 2, invert: theme.appearance === "light" });
 		return new Text(
-			`${code}\nScan with the phone, then press Start in Telegram: ${url}\n(/remote again hides this)`,
+			`${code}\nScan with the phone to open pipi there (${SITE}).\nThe code holds your bot token: do not share a photo of it. (/remote again hides this)`,
 			1,
 			0,
 		);

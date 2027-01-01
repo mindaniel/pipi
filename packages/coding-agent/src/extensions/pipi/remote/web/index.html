@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+	<meta name="theme-color" content="#1f1e1d">
+	<meta name="apple-mobile-web-app-capable" content="yes">
+	<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+	<title>pipi</title>
+	<link rel="manifest" href="manifest.webmanifest">
+	<link rel="icon" href="icon.svg">
+	<link rel="apple-touch-icon" href="icon-180.png">
+	<link rel="stylesheet" href="style.css">
+</head>
+<body>
+	<header>
+		<button id="back" class="icon" aria-label="Chats" hidden>‹</button>
+		<div class="title"><span id="title">pipi</span><span id="subtitle"></span></div>
+		<button id="menu" class="icon" aria-label="Menu" hidden>⋯</button>
+	</header>
+
+	<main id="setup" hidden>
+		<h1>Connect pipi</h1>
+		<p>Scan the QR code from <code>/remote</code> in pipi, or paste your Telegram bot token.</p>
+		<form id="setup-form">
+			<input id="token" type="password" autocomplete="off" placeholder="Bot token" required>
+			<button type="submit">Connect</button>
+		</form>
+		<p id="setup-error" class="error"></p>
+	</main>
+
+	<main id="chats" hidden>
+		<ul id="chat-list"></ul>
+		<p id="chats-empty" class="muted" hidden>No shared chats. In pipi: <code>/remote</code> → Share this chat.</p>
+	</main>
+
+	<main id="chat" hidden>
+		<div id="messages"></div>
+	</main>
+
+	<footer id="composer" hidden>
+		<div id="live" hidden></div>
+		<form id="send-form">
+			<textarea id="input" rows="1" placeholder="Message" enterkeyhint="send"></textarea>
+			<button id="stop" type="button" class="stop" hidden aria-label="Stop">■</button>
+			<button id="send" type="submit" aria-label="Send">↑</button>
+		</form>
+	</footer>
+
+	<dialog id="sheet">
+		<form method="dialog">
+			<button value="chats">Switch chat</button>
+			<button value="update">Update pipi on this PC</button>
+			<button value="forget" class="danger">Forget the token on this phone</button>
+			<button value="">Cancel</button>
+		</form>
+	</dialog>
+
+	<script type="module" src="app.js"></script>
+</body>
+</html>
