@@ -1,39 +1,31 @@
-// Remote-control settings in ~/.pipi/remote.json. The bot token and AES key are sealed (DPAPI on Windows) and
-// opened in memory only; elsewhere the file is readable by its owner only.
+// Remote-control settings in ~/.pipi/remote.json: the bot token (sealed with DPAPI on Windows, opened in memory
+// only; elsewhere the file is readable by its owner only) and the chat the mailbox is in.
 
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { seal, unseal } from "../web/secrets.ts";
-import type { Secrets } from "./frame.ts";
 
 function pipiDir(): string {
 	return process.env.PIPI_DIR?.trim() || path.join(os.homedir(), ".pipi");
-}
-
-export interface Device {
-	id: string;
-	name: string;
-	added: string;
 }
 
 export interface RemoteFile {
 	/** Sealed bot token. */
 	token?: string;
 	chatId?: number;
-	/** Sealed AES key, base64. */
-	key?: string;
 	botName?: string;
-	/** This PC as a device: its id and name. */
+	/** This PC's id when attached to a shared window. */
 	deviceId?: string;
-	deviceName?: string;
-	/** Devices this PC, as host, accepts. */
-	devices?: Device[];
-	/** Private GitHub repo the pairing box goes through. */
-	pairRepo?: string;
 }
 
-export function remoteFile(): string {
+export interface Bot {
+	token: string;
+	chatId: number;
+	botName: string;
+}
+
+function remoteFile(): string {
 	return path.join(pipiDir(), "remote.json");
 }
 
@@ -52,31 +44,28 @@ export function writeRemote(data: RemoteFile): void {
 	if (process.platform !== "win32") chmodSync(file, 0o600);
 }
 
-export function saveSecrets(data: RemoteFile, secrets: Secrets): RemoteFile {
-	const next = { ...data, token: seal(secrets.token), chatId: secrets.chatId, key: seal(secrets.key) };
-	writeRemote(next);
-	return next;
+/** Saves the bot, sealed. */
+export function saveBot(bot: Bot): void {
+	writeRemote({ ...readRemote(), token: seal(bot.token), chatId: bot.chatId, botName: bot.botName });
 }
 
-/** The unsealed secrets, or undefined before setup. */
-export function loadSecrets(data = readRemote()): Secrets | undefined {
-	if (!data.token || !data.key || data.chatId === undefined) return undefined;
-	return { token: unseal(data.token), chatId: data.chatId, key: unseal(data.key) };
+/** The bot with its token unsealed, or undefined before setup. */
+export function loadBot(data = readRemote()): Bot | undefined {
+	if (!data.token || data.chatId === undefined) return undefined;
+	return { token: unseal(data.token), chatId: data.chatId, botName: data.botName ?? "" };
 }
 
-/** Action ids already run, with when; kept a day so a repeat gets 409 even after a restart. */
+/** Action ids already run, with when; kept a day so a repeat is not run again, even after a restart. */
 export class SeenStore {
 	private readonly file = path.join(pipiDir(), "remote-seen.json");
-	private seen: Record<string, number>;
+	private seen: Record<string, number> = {};
 
 	constructor() {
-		this.seen = {};
-		if (existsSync(this.file)) {
-			try {
-				this.seen = JSON.parse(readFileSync(this.file, "utf8")) as Record<string, number>;
-			} catch {
-				this.seen = {};
-			}
+		if (!existsSync(this.file)) return;
+		try {
+			this.seen = JSON.parse(readFileSync(this.file, "utf8")) as Record<string, number>;
+		} catch {
+			this.seen = {};
 		}
 	}
 

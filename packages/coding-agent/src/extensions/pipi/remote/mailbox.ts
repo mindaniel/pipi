@@ -1,14 +1,13 @@
-// The mailbox: one pinned document message in the owner's private chat with the bot. Devices and the host
-// take turns editing it; nobody connects to anybody, and both only call api.telegram.org.
+// The mailbox: one pinned document message in the owner's private chat with the bot, holding the board
+// (frame.ts). Every side reads it and edits it; nobody connects to anybody, all only call api.telegram.org.
 //
-// Caption "q <device> <base64>" is a question from a device, "a <base64>" the host's answer. A frame longer
-// than fits in a caption goes into the attached file as raw bytes, and the caption says "q <device> file <hex>"
-// or "a file <hex>". Telegram does not deliver a bot's own messages through getUpdates, so both sides read the
-// pinned message with getChat.
+// Caption "b <base64>" holds the sealed board; a board longer than fits in a caption goes into the attached
+// file as raw bytes, and the caption says "b file <hex>". Telegram does not deliver a bot's own messages through
+// getUpdates, so every side reads the pinned message with getChat.
 //
 // Never log a Telegram URL or error with one: it holds the token.
 
-import { type Answer, openFrame, type Question, randomId, type Side, sealFrame } from "./frame.ts";
+import { type Board, emptyBoard, openBoard, randomId, sealBoard } from "./frame.ts";
 
 const CAPTION_MAX = 1000;
 const API = "https://api.telegram.org";
@@ -91,7 +90,7 @@ export class Telegram {
 		return this.call("getMe");
 	}
 
-	/** The newest private chat that wrote to the bot, for setup (pressing Start). */
+	/** The newest private chat that wrote to the bot (pressing Start counts), for setup. */
 	async findOwnerChat(): Promise<{ chatId: number; name: string } | undefined> {
 		const updates = await this.call<{ update_id: number; message?: TgMessage }[]>("getUpdates", { timeout: 0 });
 		for (const update of [...updates].reverse()) {
@@ -103,16 +102,16 @@ export class Telegram {
 	}
 }
 
-export type Incoming = { side: "q"; device: string; frame: Question } | { side: "a"; frame: Answer } | { side: "none" };
-
 /** One side's view of the mailbox. */
 export class Mailbox {
-	private messageId: number | undefined;
-	private lastSignature = "";
-
 	readonly tg: Telegram;
 	readonly chatId: number;
 	private readonly key: Buffer;
+	private messageId: number | undefined;
+	private lastSignature = "";
+	/** The board as last read or written. */
+	board: Board = emptyBoard();
+
 	constructor(tg: Telegram, chatId: number, key: Buffer) {
 		this.tg = tg;
 		this.chatId = chatId;
@@ -120,63 +119,43 @@ export class Mailbox {
 	}
 
 	/**
-	 * The mailbox frame if it changed since the last read; undefined when unchanged. A frame sealed with
-	 * another key (or broken) reads as none, so a stranger's edit is ignored.
+	 * Reads the board; true when it changed since the last read. A board sealed with another key (another
+	 * bot's, or broken) reads as empty, so the next write replaces it.
 	 */
-	async read(): Promise<Incoming | undefined> {
+	async read(): Promise<boolean> {
 		const chat = await this.tg.call<{ pinned_message?: TgMessage }>("getChat", { chat_id: this.chatId });
 		const pinned = chat.pinned_message;
-		if (!pinned?.document) {
-			this.messageId = undefined;
-			if (this.lastSignature === "none") return undefined;
-			this.lastSignature = "none";
-			return { side: "none" };
-		}
-		this.messageId = pinned.message_id;
-		const caption = pinned.caption ?? "";
-		const signature = `${pinned.message_id}|${pinned.document.file_unique_id}|${caption}`;
-		if (signature === this.lastSignature) return undefined;
-		this.lastSignature = signature;
+		const caption = pinned?.caption ?? "";
+		const signature = pinned?.document ? `${pinned.message_id}|${pinned.document.file_unique_id}|${caption}` : "none";
+		this.messageId = pinned?.document ? pinned.message_id : undefined;
+		if (signature === this.lastSignature) return false;
 		const parts = caption.split(" ");
-		const side = parts[0];
-		try {
-			if (side === "q" && parts.length >= 3) {
-				const bytes = await this.payload(parts.slice(2), pinned.document.file_id);
-				const frame = openFrame<Question>(this.key, "q", bytes);
-				if (frame.d !== parts[1]) return { side: "none" };
-				return { side: "q", device: parts[1], frame };
-			}
-			if (side === "a" && parts.length >= 2) {
-				const bytes = await this.payload(parts.slice(1), pinned.document.file_id);
-				return { side: "a", frame: openFrame<Answer>(this.key, "a", bytes) };
-			}
-		} catch (error) {
-			if (error instanceof TelegramError) {
-				this.lastSignature = "";
-				throw error;
+		let board = emptyBoard();
+		if (pinned?.document && parts[0] === "b" && parts[1]) {
+			const bytes =
+				parts[1] === "file" ? await this.tg.download(pinned.document.file_id) : Buffer.from(parts[1], "base64");
+			try {
+				board = openBoard(this.key, bytes);
+			} catch {
+				// Not ours; replaced on the next write.
 			}
 		}
-		return { side: "none" };
+		this.lastSignature = signature;
+		this.board = board;
+		return true;
 	}
 
-	private payload(rest: string[], fileId: string): Promise<Buffer> | Buffer {
-		if (rest[0] === "file") return this.tg.download(fileId);
-		return Buffer.from(rest[0], "base64");
-	}
-
-	/** Puts a frame in the mailbox, making (and pinning) the message when there is none. */
-	async write(side: Side, frame: Question | Answer, device?: string): Promise<void> {
-		const sealed = sealFrame(this.key, side, frame);
-		const head = side === "q" ? `q ${device}` : "a";
-		const inline = `${head} ${sealed.toString("base64")}`;
-		const caption = inline.length <= CAPTION_MAX ? inline : `${head} file ${randomId(8)}`;
+	/** Puts the board in the mailbox, making (and pinning) the message when there is none. */
+	async write(board: Board): Promise<void> {
+		const sealed = sealBoard(this.key, board);
+		const inline = `b ${sealed.toString("base64")}`;
+		const caption = inline.length <= CAPTION_MAX ? inline : `b file ${randomId(8)}`;
 		const file = inline.length <= CAPTION_MAX ? undefined : sealed;
-		if (this.messageId === undefined) await this.read().catch(() => undefined);
+		this.board = board;
 		if (this.messageId !== undefined) {
 			try {
 				await this.edit(this.messageId, caption, file);
-				// Our own write is not news when read back.
-				this.lastSignature = "";
+				// Read back, our own write is news to nobody but harmless: it reads the same.
 				return;
 			} catch (error) {
 				if (
@@ -198,7 +177,6 @@ export class Mailbox {
 			disable_notification: true,
 		});
 		this.messageId = sent.message_id;
-		this.lastSignature = "";
 	}
 
 	private async edit(messageId: number, caption: string, file: Buffer | undefined): Promise<void> {
