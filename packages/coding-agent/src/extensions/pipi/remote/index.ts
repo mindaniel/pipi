@@ -193,8 +193,13 @@ async function control(ctx: ExtensionCommandContext): Promise<void> {
 		withSession: async (view) => {
 			const live = (turn: Turn) => {
 				const lines = turn.text.split("\n").filter(Boolean).slice(-6);
-				const tools = turn.tools.slice(-2).map((t) => `· ${t}`);
-				view.ui.setWidget(LIVE_WIDGET, [`${slot.name} is working…  (/stop stops it)`, ...tools, ...lines]);
+				const doing =
+					turn.stage === "thinking"
+						? "is thinking…"
+						: turn.stage === "tool"
+							? `is running ${turn.tools.at(-1) ?? "a tool"}…`
+							: "is writing…";
+				view.ui.setWidget(LIVE_WIDGET, [`${slot.name} ${doing}  (/stop stops it)`, ...lines]);
 			};
 			// Sent after the view may be gone (left with /new): nothing to show it in then.
 			const post = (message: Parameters<typeof view.sendMessage>[0]) =>

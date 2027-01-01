@@ -28,6 +28,8 @@ const ACTIVE_POLL_MS = 500;
 const IDLE_POLL_MS = 2500;
 /** At most one board edit a second while a reply streams. */
 const WRITE_EVERY_MS = 1000;
+/** A streaming reply is written at most this often: each write is an edit of the pinned message. */
+const STREAM_EVERY_MS = 2000;
 /** Written now and then even when nothing changed, so the window stays on the list. */
 const HEARTBEAT_MS = 5 * 60_000;
 /** Turns are streamed only while an attached PC wrote this recently (PCs ping every few minutes). */
@@ -113,6 +115,8 @@ export class RemoteHost {
 	private turns: Turn[] = [];
 	private turnDone = "";
 	private dirty = true;
+	/** A result waits to be written: sooner than a streaming reply. */
+	private answered = false;
 	private lastWrite = 0;
 	/** The phone slot as this window last wrote it, while it reads (or just handed off) the phone. */
 	private phone: PhoneSlot | undefined;
@@ -175,9 +179,11 @@ export class RemoteHost {
 		const mine = board.hosts[this.id];
 		const lost = !mine || mine.v !== this.v;
 		const streaming = this.dirty && this.watchers(board) > 0;
-		const due = lost || streaming || this.phoneDirty || now - this.lastWrite > HEARTBEAT_MS;
-		if (due && now - this.lastWrite >= WRITE_EVERY_MS) {
+		const urgent = lost || this.answered || this.phoneDirty || now - this.lastWrite > HEARTBEAT_MS;
+		const gap = urgent ? WRITE_EVERY_MS : STREAM_EVERY_MS;
+		if ((urgent || streaming) && now - this.lastWrite >= gap) {
 			this.dirty = false;
+			this.answered = false;
 			this.phoneDirty = false;
 			this.lastWrite = now;
 			this.v++;
@@ -295,6 +301,7 @@ export class RemoteHost {
 		}
 		this.results.push({ result: { d: device, k, s, ...(b === undefined ? {} : { b }) }, at: this.now() });
 		this.dirty = true;
+		this.answered = true;
 	}
 
 	private onRequest(deviceId: string, name: string, request: Request): void {
@@ -404,8 +411,14 @@ export class RemoteHost {
 	onMessageUpdate(message: { role?: string; content?: unknown; errorMessage?: string }): void {
 		const turn = this.live();
 		if (!turn || message.role !== "assistant") return;
-		const text = [this.turnDone, messageText(message)].filter(Boolean).join("\n\n");
-		turn.text = text.length > TURN_TEXT_MAX ? `…${text.slice(-TURN_TEXT_MAX)}` : text;
+		const joined = [this.turnDone, messageText(message)].filter(Boolean).join("\n\n");
+		const text = joined.length > TURN_TEXT_MAX ? `…${joined.slice(-TURN_TEXT_MAX)}` : joined;
+		const last = Array.isArray(message.content) ? (message.content as Block[]).at(-1)?.type : "text";
+		const stage = last === "thinking" ? "thinking" : last === "toolCall" ? "tool" : "writing";
+		// Thinking streams many small updates that change nothing shown: no write for those.
+		if (text === turn.text && stage === turn.stage) return;
+		turn.text = text;
+		turn.stage = stage;
 		this.dirty = true;
 	}
 
@@ -420,6 +433,7 @@ export class RemoteHost {
 		const turn = this.live();
 		if (!turn) return;
 		turn.tools = [...turn.tools, toolLine(name, args)].slice(-100);
+		turn.stage = "tool";
 		this.dirty = true;
 	}
 
@@ -427,6 +441,7 @@ export class RemoteHost {
 		const turn = this.live();
 		if (turn) {
 			turn.done = true;
+			turn.stage = undefined;
 			this.toPhone(turn);
 		}
 		this.dirty = true;

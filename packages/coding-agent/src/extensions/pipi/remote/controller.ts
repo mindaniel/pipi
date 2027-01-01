@@ -38,7 +38,7 @@ export class RemoteController {
 	private readonly view: TurnView;
 	private readonly open = new Map<string, Open>();
 	/** Per turn: text and tool count last handed to the view, and whether it finished. */
-	private readonly known = new Map<string, { text: number; tools: number; done: boolean }>();
+	private readonly known = new Map<string, { text: number; tools: number; stage?: string; done: boolean }>();
 	private v = 0;
 	private lastWrite = 0;
 	private changed = true;
@@ -141,9 +141,10 @@ export class RemoteController {
 			return;
 		}
 		if (known.done) return;
-		if (turn.text.length !== known.text || turn.tools.length !== known.tools) {
+		if (turn.text.length !== known.text || turn.tools.length !== known.tools || turn.stage !== known.stage) {
 			known.text = turn.text.length;
 			known.tools = turn.tools.length;
+			known.stage = turn.stage;
 			if (!turn.done) this.view.progress(turn);
 		}
 		if (turn.done) {

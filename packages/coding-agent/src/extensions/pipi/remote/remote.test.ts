@@ -248,6 +248,23 @@ describe("remote control", () => {
 		expect(updateCalls).toEqual(["C:/pipi"]);
 	});
 
+	it("a thinking model does not rewrite the board on every thinking update", async () => {
+		const { tg, h1, a, out, round } = setup();
+		void a.ask("history");
+		for (let i = 0; i < 4; i++) await round();
+		h1.onInput("think hard");
+		await round();
+		const edits = () => tg.calls.filter((c) => c.startsWith("edit")).length;
+		const before = edits();
+		for (let i = 0; i < 10; i++) {
+			h1.onMessageUpdate({ role: "assistant", content: [{ type: "thinking", thinking: `step ${i}` }] });
+			await round();
+		}
+		// One write for the stage changing to "thinking", none for the thinking itself.
+		expect(edits() - before).toBe(1);
+		expect(out.a).toContain("live  []");
+	});
+
 	it("takes a stopped window off the list", async () => {
 		const { mailbox, h1, h2, round } = setup();
 		for (let i = 0; i < 3; i++) await round();

@@ -37,6 +37,8 @@ export interface Turn {
 	text: string;
 	tools: string[];
 	done: boolean;
+	/** What the agent is doing now, while not done. */
+	stage?: "thinking" | "writing" | "tool";
 }
 
 /** A shared window. */
