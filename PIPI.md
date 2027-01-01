@@ -35,7 +35,7 @@ pipi's own state is in `~/.pipi` (chat pins, raw web logs, runbatch log, workers
 
 ## pi files pipi changes
 
-Check these when merging pi updates: `src/extensions/index.ts` (registers pipi), `src/modes/interactive/interactive-mode.ts` (/login choice, command usage, sorted / list), `src/modes/interactive/components/settings-selector.ts` (sorted settings), `.husky/pre-commit` (no npm), `packages/coding-agent/tsconfig.build.json` (test files left out of the build).
+Check these when merging pi updates: `src/extensions/index.ts` (registers pipi), `src/modes/interactive/interactive-mode.ts` (/login choice, command usage, sorted / list), `src/modes/interactive/components/settings-selector.ts` (sorted settings), `.husky/pre-commit` (no npm), `packages/coding-agent/tsconfig.build.json`, `README.md` (test files left out of the build).
 
 ## Build (no npm)
 

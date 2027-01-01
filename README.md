@@ -1,73 +1,104 @@
-<p align="center">
-  <a href="https://pi.dev">
-    <img alt="pi logo" src="https://pi.dev/logo-auto.svg" width="128">
-  </a>
-</p>
-<p align="center">
-  <a href="https://discord.com/invite/3cU7Bz4UPx"><img alt="Discord" src="https://img.shields.io/badge/discord-community-5865F2?style=flat-square&logo=discord&logoColor=white" /></a>
-  <a href="https://www.npmjs.com/package/@earendil-works/pi-coding-agent"><img alt="npm" src="https://img.shields.io/npm/v/@earendil-works/pi-coding-agent?style=flat-square" /></a>
-</p>
+# pipi
 
-> New issues and PRs from new contributors are auto-closed by default. Maintainers review auto-closed issues daily. See [CONTRIBUTING.md](CONTRIBUTING.md).
+pipi is a fork of [pi](https://github.com/earendil-works/pi) (the `@earendil-works/pi-coding-agent` CLI) with the web-chat providers and tools from clinemin: DeepSeek, Qwen, Claude, ChatGPT, Gemini, Grok, Kimi and Copilot in the browser, `/manager` teams, `/phone`, local llama.cpp and more. [PIPI.md](PIPI.md) lists everything pipi adds.
 
-# Pi
+pipi is not on npm. You install it by cloning this repo and building it, and you run it with the `pipi` command. It doesn't replace `pi`: both can be installed side by side.
 
-Pi is a minimal, extensible agent harness that you can make your own.
+## Install
 
-Adapt Pi to your workflows, not the other way around. Customize Pi with [extensions](packages/coding-agent/docs/extensions.md), [skills](packages/coding-agent/docs/skills.md), [prompt templates](packages/coding-agent/docs/prompt-templates.md), and [themes](packages/coding-agent/docs/themes.md). Bundle them as [Pi packages](packages/coding-agent/docs/packages.md) and share via npm or git.
+You need **git**, **Node.js 22.19 or newer** and **bun**. This repo is private, so sign in to GitHub first (`gh auth login`, or a git credential helper).
 
-Pi ships with powerful defaults but skips features like sub-agents and plan mode. Ask Pi to build what you want, or install a package that does it your way.
+### With admin rights
 
-Use Pi [interactively](packages/coding-agent/docs/usage.md), automate it in [print or JSON mode](packages/coding-agent/docs/cli.md), control it over [RPC](packages/coding-agent/docs/rpc.md), or build apps with the [Pi TypeScript SDK](packages/coding-agent/docs/sdk.md). See [OpenClaw](https://github.com/OpenClaw/OpenClaw) for a real-world integration.
+Install git, Node.js and bun the usual way (for example `winget install Git.Git OpenJS.NodeJS.LTS Oven-sh.Bun` on Windows, or your package manager on Linux/macOS). Then follow "Build and add the `pipi` command" below.
 
-## Getting started
+### Without admin rights
 
-Install the command-line interface:
+Everything goes into your home folder. Nothing needs sudo or an administrator.
+
+**Linux / macOS:**
 
 ```bash
-curl -fsSL https://pi.dev/install.sh | sh
+# Node.js, through nvm (installs to ~/.nvm)
+curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | bash
+. ~/.nvm/nvm.sh && nvm install 24
+
+# bun (installs to ~/.bun)
+curl -fsSL https://bun.sh/install | bash
+. ~/.bashrc
 ```
 
-On Windows:
+If git is missing and you can't install it, ask the server admin. Most servers have it.
 
-```shell
-powershell -c "irm https://pi.dev/install.ps1 | iex"
+**Windows (PowerShell, no administrator):**
+
+```powershell
+# Node.js: portable zip into %LOCALAPPDATA%\node, added to your user PATH
+$v = "v24.22.3"
+$dir = "$env:LOCALAPPDATA\node"
+Invoke-WebRequest "https://nodejs.org/dist/$v/node-$v-win-x64.zip" -OutFile "$env:TEMP\node.zip"
+Expand-Archive "$env:TEMP\node.zip" "$env:TEMP\node-unzip" -Force
+New-Item -ItemType Directory -Force $dir | Out-Null
+Copy-Item "$env:TEMP\node-unzip\node-$v-win-x64\*" $dir -Recurse -Force
+[Environment]::SetEnvironmentVariable("Path", "$dir;" + [Environment]::GetEnvironmentVariable("Path", "User"), "User")
+
+# bun (installs to %USERPROFILE%\.bun and adds itself to your user PATH)
+powershell -c "irm bun.sh/install.ps1 | iex"
 ```
 
-The installer pins all dependencies and updates Pi with `pi update`. Alternatively, install directly with npm, which does not pin transitive dependencies:
+Close and reopen the terminal so the new PATH is used. For git without admin, use the portable "Git for Windows" (`PortableGit-*.7z.exe` from https://git-scm.com/download/win) and add its `cmd` folder to your user PATH the same way.
+
+### Build and add the `pipi` command
+
+**Linux / macOS:**
 
 ```bash
-npm install -g --ignore-scripts @earendil-works/pi-coding-agent
+git clone https://github.com/mindaniel/pipi.git ~/pipi
+cd ~/pipi
+bun install
+node scripts/pipi-build.mjs
+
+mkdir -p ~/.local/bin
+printf '#!/bin/sh\nexec node "%s/packages/coding-agent/dist/bundle/cli.js" "$@"\n' "$HOME/pipi" > ~/.local/bin/pipi
+chmod +x ~/.local/bin/pipi
 ```
 
-Pi requires Node.js 22.19 or newer. The macOS, Linux, and Windows installers can install it if needed. Pi does not require dependency lifecycle scripts for a normal npm installation.
+If `pipi` is not found afterwards, add `export PATH="$HOME/.local/bin:$PATH"` to `~/.bashrc`.
 
-Start Pi in the directory where you want it to work:
+**Windows (PowerShell):**
+
+```powershell
+git clone https://github.com/mindaniel/pipi.git "$env:USERPROFILE\pipi"
+cd "$env:USERPROFILE\pipi"
+bun install
+node scripts/pipi-build.mjs
+
+$bin = "$env:USERPROFILE\.local\bin"
+New-Item -ItemType Directory -Force $bin | Out-Null
+"@echo off`r`nnode `"$env:USERPROFILE\pipi\packages\coding-agent\dist\bundle\cli.js`" %*" | Out-File "$bin\pipi.cmd" -Encoding ascii
+if (([Environment]::GetEnvironmentVariable("Path", "User")) -notlike "*$bin*") {
+  [Environment]::SetEnvironmentVariable("Path", "$bin;" + [Environment]::GetEnvironmentVariable("Path", "User"), "User")
+}
+```
+
+Never use npm, yarn or pnpm in this repo; `scripts/pipi-build.mjs` runs the build without npm.
+
+### Start
 
 ```bash
 cd /path/to/project
-pi
+pipi
 ```
 
-For a built-in AI provider, run `/login` inside Pi to connect a subscription or API key. Then give Pi a task.
+Pick a model with `/model`, and sign in with `/login`. On a web model `/login` opens pipi's browser so you can sign in to that site; a server without a screen can't show that window, so use an API key or a local model there.
 
-See the [documentation](https://pi.dev/docs/latest) for full setup and usage instructions, or [visit pi.dev](https://pi.dev) for demos.
+### Update
 
-## Run with Nix
+Run `/update` inside pipi (pull, `bun install` if needed, rebuild), then restart it. `/update pi` merges pi's newest release into pipi.
 
-```bash
-nix run github:earendil-works/pi/stable
-```
+---
 
-`stable` points at the latest release. Install it with `nix profile add github:earendil-works/pi/stable` and update with `nix profile upgrade pi`. Use a release tag such as `github:earendil-works/pi/v1.0.0` to pin a version, or `github:earendil-works/pi` for unreleased changes on `main`. Nix builds Pi from source.
-
-Supports ARM64 and x86-64 on Linux and macOS. Use `nix build .` or `nix run .` to build or run your checkout.
-
-Nix builds are offline, so the bundled model data comes from a pi.dev model catalog revision pinned in `nix/model-catalog.json`. At runtime, Pi still overlays newer catalog data from pi.dev as usual. The Nix workflow replaces the pin on `main` when it no longer matches the checkout, for example after a provider is added or gains a new model type. To refresh it by hand:
-
-```bash
-npm run update:model-catalog-pin
-```
+*The rest of this file is pi's own README. Where it says `pi` or `npm install`, that is for the original pi, not pipi.*
 
 ## Packages
 
