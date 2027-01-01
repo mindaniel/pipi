@@ -376,7 +376,7 @@ function getResumeArgs(sessionManager: SessionManager): string[] | undefined {
 	const sessionFile = sessionManager.getSessionFile();
 	if (!sessionFile || !fs.existsSync(sessionFile)) return undefined;
 
-	const args = [APP_NAME];
+	const args = ["pipi"];
 	if (!usesDefaultAgentDir()) {
 		args.push("--agent-dir", resolvePath(getAgentDir()));
 	}
@@ -2413,7 +2413,7 @@ export class InteractiveMode {
 	}
 
 	private crashReportInstructions(): string {
-		const resume = this.session.sessionFile ? `run \`${APP_NAME} -r\` to resume the session, then` : "start pi and";
+		const resume = this.session.sessionFile ? `run \`pipi -r\` to resume the session, then` : "start pipi and";
 		return `To report this crash: ${resume} run /bug. The crash details are attached automatically.`;
 	}
 
@@ -4613,11 +4613,12 @@ export class InteractiveMode {
 
 	private handleCtrlC(): void {
 		const now = Date.now();
-		if (now - this.lastSigintTime < 500) {
+		if (now - this.lastSigintTime < 2000) {
 			void this.shutdown();
 		} else {
 			this.clearEditor();
 			this.lastSigintTime = now;
+			this.showStatus(`Press ${keyText("app.clear")} again to exit`);
 		}
 	}
 
