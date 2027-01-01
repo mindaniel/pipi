@@ -4,7 +4,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RemoteController, type TurnView } from "./controller.ts";
 import { fetchFile, PIECE_MAX, safeName, sendFile } from "./files.ts";
-import { boardKey, emptyBoard, openBoard, sealBoard, type Turn } from "./frame.ts";
+import { boardKey, doneLine, duration, emptyBoard, openBoard, sealBoard, sentLine, type Turn } from "./frame.ts";
 import { RemoteHost } from "./host.ts";
 import { Mailbox, Telegram } from "./mailbox.ts";
 import { readBeacon, saveBeacon } from "./phone.ts";
@@ -335,7 +335,11 @@ describe("the phone (Telegram chat)", () => {
 		h1.onInput("hello from the phone");
 		h1.onMessageEnd({ role: "assistant", content: [{ type: "text", text: "Hi phone." }] });
 		h1.onAgentEnd();
-		await vi.waitFor(() => expect(tg.sent.map((m) => m.text)).toEqual(["Hi phone."]));
+		await vi.waitFor(() =>
+			expect(tg.sent.map((m) => m.text)).toEqual([
+				expect.stringMatching(/^Hi phone\.\n\n— sent \d\d:\d\d:\d\d · received .*\ndone .*took/),
+			]),
+		);
 	});
 
 	it("/chats lists the shared chats as buttons, and a press moves the phone to that chat", async () => {
@@ -449,6 +453,32 @@ describe("files", () => {
 		const dir = path.join(home, "uploads", new Date().toISOString().slice(0, 10));
 		expect(readFileSync(path.join(dir, readdirSync(dir)[0]), "utf8")).toBe("hello file");
 		expect(tg.deleted).toEqual(ref.parts.map((p) => p.m));
+	});
+
+	it("a turn carries when it was uploaded, sent, received, started and done, to the PC that sent it", async () => {
+		const { w, h, pc, turns, round } = setup();
+		for (let i = 0; i < 2; i++) await round();
+		const up = Date.now() - 5000;
+		const ref = await sendFile(pc.box.tg, 1, pc.box.key, {
+			name: "a.txt",
+			mime: "text/plain",
+			data: Buffer.from("x"),
+		});
+		const asked = pc.ask("prompt", "look", [ref], up);
+		for (let i = 0; i < 4; i++) await round();
+		await expect(asked).resolves.toMatchObject({ s: 200 });
+		h.onInput(w.sent[0]);
+		h.onMessageEnd({ role: "assistant", content: [{ type: "text", text: "Seen." }] });
+		h.onAgentEnd();
+		for (let i = 0; i < 4; i++) await round();
+		const at = turns.at(-1)?.at;
+		expect(at?.up).toBe(up);
+		expect(at?.sent).toBeGreaterThan(up);
+		expect(at?.got).toBeGreaterThanOrEqual(at?.sent ?? Infinity);
+		expect(at?.end).toBeGreaterThanOrEqual(at?.start ?? Infinity);
+		expect(sentLine(at)).toMatch(/^sent \d\d:\d\d:\d\d \(upload \d+s\) · received \d\d:\d\d:\d\d \(\+/);
+		expect(doneLine(at)).toMatch(/^done \d\d:\d\d:\d\d \(took /);
+		expect(duration(65_000)).toBe("1m05s");
 	});
 
 	it("a picture also goes to a model that reads images", async () => {

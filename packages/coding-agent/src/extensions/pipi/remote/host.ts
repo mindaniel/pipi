@@ -15,6 +15,8 @@ import { findCheckout, updatePipi } from "../update.ts";
 import { dropFile, fetchFile, mimeOf, saveUnique, sendFile } from "./files.ts";
 import {
 	type Board,
+	doneLine,
+	duration,
 	type FileRef,
 	type HostSlot,
 	type PhoneSlot,
@@ -22,6 +24,8 @@ import {
 	type Request,
 	type Result,
 	randomId,
+	sentLine,
+	type Times,
 	type Turn,
 } from "./frame.ts";
 import type { Mailbox } from "./mailbox.ts";
@@ -142,7 +146,7 @@ export class RemoteHost {
 	private phoneActiveAt = 0;
 	private typingAt = 0;
 	/** Who sent the prompts not yet seen by the input event, oldest first. */
-	private readonly senders: { name: string; text: string }[] = [];
+	private readonly senders: { name: string; text: string; at: Omit<Times, "start"> }[] = [];
 
 	constructor(pi: ExtensionAPI, ctx: ExtensionContext, mailbox: Mailbox, now: () => number = Date.now) {
 		this.pi = pi;
@@ -262,7 +266,7 @@ export class RemoteHost {
 
 	private async onPhone(board: Board, event: PhoneEvent): Promise<void> {
 		const { tg, chatId } = this.mailbox;
-		const t = this.now();
+		const t = event.kind === "text" && event.date ? event.date : this.now();
 		const k = `u${event.id}`;
 		if (event.kind === "pick") {
 			const target = board.hosts[event.to];
@@ -286,7 +290,7 @@ export class RemoteHost {
 			await sendPicker(tg, chatId, chats);
 			return;
 		}
-		this.phoneActiveAt = t;
+		this.phoneActiveAt = this.now();
 		const action = /^\/stop\b/i.test(text) ? "stop" : /^\/update\b/i.test(text) ? "update" : "prompt";
 		if (action === "update") await sendPhone(tg, chatId, `Updating pipi on ${os.hostname()}…`);
 		this.onRequest(PHONE, PHONE, { k, t, m: action, ...(action === "prompt" ? { b: text } : {}) });
@@ -327,7 +331,9 @@ export class RemoteHost {
 		// Still in the PC's slot until it sees the result: already answered.
 		if (this.seen.has(key)) return;
 		this.seen.add(key);
-		if (Math.abs(this.now() - request.t) > MAX_AGE_MS) {
+		const at = { sent: request.t, got: this.now(), ...(request.u !== undefined ? { up: request.u } : {}) };
+		// The phone's messages are read once, in order, and carry Telegram's time: a late one still counts.
+		if (deviceId !== PHONE && Math.abs(this.now() - request.t) > MAX_AGE_MS) {
 			this.reply(deviceId, request.k, 408, "Too old; send it again.");
 			return;
 		}
@@ -339,9 +345,9 @@ export class RemoteHost {
 					this.reply(deviceId, request.k, text || files.length ? 503 : 400, "Not sent; try again.");
 					return;
 				}
-				if (files.length) void this.promptWithFiles(deviceId, name, request.k, text, files);
+				if (files.length) void this.promptWithFiles(deviceId, name, request.k, text, files, at);
 				else {
-					this.prompt(name, text);
+					this.prompt(name, text, at);
 					this.reply(deviceId, request.k, 200);
 				}
 				return;
@@ -353,7 +359,11 @@ export class RemoteHost {
 			case "history": {
 				const file = this.ctx?.sessionManager.getSessionFile();
 				const entries = file ? readTranscript(file).slice(-6) : [];
-				const text = entries.map(({ role, text: t }) => ({ role, text: t.slice(-4000) }));
+				const text = entries.map(({ role, text: t, at }) => ({
+					role,
+					text: t.slice(-4000),
+					...(at ? { at } : {}),
+				}));
 				this.reply(deviceId, request.k, 200, JSON.stringify(text));
 				return;
 			}
@@ -365,9 +375,9 @@ export class RemoteHost {
 		}
 	}
 
-	private prompt(name: string, text: string, images: ImageContent[] = []): void {
+	private prompt(name: string, text: string, at: Omit<Times, "start">, images: ImageContent[] = []): void {
 		if (!this.ctx) return;
-		this.senders.push({ name, text });
+		this.senders.push({ name, text, at });
 		const content = images.length ? [{ type: "text" as const, text }, ...images] : text;
 		if (this.ctx.isIdle()) this.pi.sendUserMessage(content);
 		else this.pi.sendUserMessage(content, { deliverAs: "followUp" });
@@ -383,8 +393,15 @@ export class RemoteHost {
 		k: string,
 		text: string,
 		files: FileRef[],
+		at: Omit<Times, "start">,
 	): Promise<void> {
 		const { tg, chatId, key } = this.mailbox;
+		const total = sizeText(files.reduce((sum, ref) => sum + ref.size, 0));
+		const count = `${files.length} file${files.length === 1 ? "" : "s"}`;
+		this.ctx?.ui.notify(
+			`${name} sent ${count} (${total}): ${sentLine({ ...at, start: this.now() })}. Fetching…`,
+			"info",
+		);
 		const dir = path.join(pipiDir(), "uploads", new Date().toISOString().slice(0, 10));
 		const lines: string[] = [];
 		const images: ImageContent[] = [];
@@ -407,8 +424,9 @@ export class RemoteHost {
 			);
 			return;
 		}
+		this.ctx?.ui.notify(`Fetched ${count} from ${name} in ${duration(this.now() - (at.got ?? this.now()))}.`, "info");
 		const note = `[Files sent from ${name}, saved at:\n${lines.join("\n")}]`;
-		this.prompt(name, text ? `${text}\n\n${note}` : note, images);
+		this.prompt(name, text ? `${text}\n\n${note}` : note, at, images);
 		this.reply(deviceId, k, 200);
 	}
 
@@ -492,8 +510,11 @@ export class RemoteHost {
 
 	onInput(text: string): void {
 		const index = this.senders.findIndex((sender) => sender.text === text.trim());
-		const from = index >= 0 ? this.senders.splice(index, 1)[0].name : "here";
-		this.turns = [...this.turns, { id: randomId(), from, user: text, text: "", tools: [], done: false }].slice(
+		const sender = index >= 0 ? this.senders.splice(index, 1)[0] : undefined;
+		const from = sender?.name ?? "here";
+		const at: Times = { ...sender?.at, start: this.now() };
+		if (sender) this.ctx?.ui.notify(`From ${from}: ${sentLine(at)}`, "info");
+		this.turns = [...this.turns, { id: randomId(), from, user: text, text: "", tools: [], done: false, at }].slice(
 			-KEEP_TURNS,
 		);
 		this.turnDone = "";
@@ -539,6 +560,7 @@ export class RemoteHost {
 		if (turn) {
 			turn.done = true;
 			turn.stage = undefined;
+			if (turn.at) turn.at.end = this.now();
 			this.toPhone(turn);
 		}
 		this.dirty = true;
@@ -551,8 +573,8 @@ export class RemoteHost {
 		if (!fromPhone && this.now() - this.phoneActiveAt > PHONE_ACTIVE_MS) return;
 		const steps = turn.tools.length ? `(${turn.tools.length} step${turn.tools.length === 1 ? "" : "s"})\n` : "";
 		const head = fromPhone ? "" : `${turn.from}: ${turn.user}\n\n`;
-		void sendPhone(this.mailbox.tg, this.mailbox.chatId, `${head}${steps}${turn.text || "(no text)"}`).catch(
-			() => undefined,
-		);
+		const times = [sentLine(turn.at), doneLine(turn.at)].filter(Boolean).join("\n");
+		const body = `${head}${steps}${turn.text || "(no text)"}${times ? `\n\n— ${times}` : ""}`;
+		void sendPhone(this.mailbox.tg, this.mailbox.chatId, body).catch(() => undefined);
 	}
 }

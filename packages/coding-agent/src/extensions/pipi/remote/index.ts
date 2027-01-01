@@ -13,7 +13,7 @@ import { getMarkdownTheme } from "../../../modes/interactive/theme/theme.ts";
 import { controlling, getControlling, setControlling } from "./control-state.ts";
 import { RemoteController, type TurnView } from "./controller.ts";
 import { fetchFile, mimeOf, saveUnique, sendFile } from "./files.ts";
-import { boardKey, type FileRef, randomId, type Turn } from "./frame.ts";
+import { boardKey, clock, doneLine, duration, type FileRef, randomId, sentLine, type Turn } from "./frame.ts";
 import { RemoteHost } from "./host.ts";
 import { Mailbox, Telegram } from "./mailbox.ts";
 import { readBeacon, saveBeacon } from "./phone.ts";
@@ -32,13 +32,14 @@ let host: RemoteHost | undefined;
 
 export function registerRemote(pi: ExtensionAPI): void {
 	pi.registerFlag("remote", { description: "Share this chat for /remote on another PC", type: "boolean" });
-	pi.registerMessageRenderer<{ from: string }>(USER, (message, _options, theme) => {
+	pi.registerMessageRenderer<{ from: string; times?: string }>(USER, (message, _options, theme) => {
 		const box = new Container();
-		box.addChild(new Text(theme.fg("dim", `${message.details?.from ?? ""}`), 1, 0));
+		const head = [message.details?.from, message.details?.times].filter(Boolean).join(" · ");
+		box.addChild(new Text(theme.fg("dim", head), 1, 0));
 		box.addChild(new UserMessageComponent(String(message.content)));
 		return box;
 	});
-	pi.registerMessageRenderer<{ tools: string[] }>(REPLY, (message, { outputPad, expanded }, theme) => {
+	pi.registerMessageRenderer<{ tools: string[]; times?: string }>(REPLY, (message, { outputPad, expanded }, theme) => {
 		const box = new Container();
 		const tools = message.details?.tools ?? [];
 		if (tools.length) {
@@ -47,6 +48,7 @@ export function registerRemote(pi: ExtensionAPI): void {
 			box.addChild(new Text(theme.fg("dim", lines.map((t) => `· ${t}`).join("\n") + more), outputPad, 0));
 		}
 		box.addChild(new Markdown(String(message.content), outputPad, 0, getMarkdownTheme()));
+		if (message.details?.times) box.addChild(new Text(theme.fg("dim", message.details.times), outputPad, 0));
 		return box;
 	});
 
@@ -196,6 +198,7 @@ async function sendFiles(ctx: ExtensionCommandContext, control: RemoteController
 		.map((p) => path.resolve(ctx.cwd, p));
 	const message = (await ctx.ui.input("Message with them (optional)", ""))?.trim() ?? "";
 	const refs: FileRef[] = [];
+	const up = Date.now();
 	try {
 		for (const file of files) {
 			ctx.ui.setWidget(LIVE_WIDGET, [`Uploading ${path.basename(file)}…`]);
@@ -215,7 +218,11 @@ async function sendFiles(ctx: ExtensionCommandContext, control: RemoteController
 		return;
 	}
 	ctx.ui.setWidget(LIVE_WIDGET, [`Sending to ${name}…`]);
-	const result = await control.ask("prompt", message, refs);
+	ctx.ui.notify(
+		`Uploaded ${refs.length} file${refs.length === 1 ? "" : "s"} in ${duration(Date.now() - up)}.`,
+		"info",
+	);
+	const result = await control.ask("prompt", message, refs, up);
 	ctx.ui.setWidget(LIVE_WIDGET, undefined);
 	if (result.s !== 200) ctx.ui.notify(`Not sent: ${result.b ?? result.s}`, "error");
 }
@@ -280,7 +287,7 @@ async function control(pi: ExtensionAPI, ctx: ExtensionCommandContext): Promise<
 						customType: USER,
 						content: turn.user,
 						display: true,
-						details: { from: turn.from },
+						details: { from: turn.from, times: sentLine(turn.at) },
 					});
 				},
 				progress: live,
@@ -290,15 +297,18 @@ async function control(pi: ExtensionAPI, ctx: ExtensionCommandContext): Promise<
 						customType: REPLY,
 						content: turn.text || "(no text)",
 						display: true,
-						details: { tools: turn.tools },
+						details: { tools: turn.tools, times: doneLine(turn.at, Date.now()) },
 					});
-					for (const ref of turn.files ?? [])
+					for (const ref of turn.files ?? []) {
+						const began = Date.now();
 						void fetchFile(box.tg, box.key, ref)
 							.then((data) => {
 								const saved = saveUnique(DOWNLOADS, ref.name, data);
-								view.ui.notify(`${slot.name} sent ${ref.name}: saved to ${saved}`, "info");
+								const took = duration(Date.now() - began);
+								view.ui.notify(`${slot.name} sent ${ref.name}: saved to ${saved} (${took})`, "info");
 							})
 							.catch((error: Error) => view.ui.notify(`Could not fetch ${ref.name}: ${error.message}`, "error"));
+					}
 				},
 				trouble: (message) => view.ui.setStatus("remote", `remote: ${message}`),
 			};
@@ -309,12 +319,14 @@ async function control(pi: ExtensionAPI, ctx: ExtensionCommandContext): Promise<
 			const history = await control.ask("history");
 			view.ui.setWidget(LIVE_WIDGET, undefined);
 			if (history.s === 200 && history.b)
-				for (const entry of JSON.parse(history.b) as { role: string; text: string }[])
+				for (const entry of JSON.parse(history.b) as { role: string; text: string; at?: number }[]) {
+					const times = entry.at ? clock(entry.at) : "";
 					await view.sendMessage(
 						entry.role === "user"
-							? { customType: USER, content: entry.text, display: true, details: { from: slot.name } }
-							: { customType: REPLY, content: entry.text, display: true, details: { tools: [] } },
+							? { customType: USER, content: entry.text, display: true, details: { from: slot.name, times } }
+							: { customType: REPLY, content: entry.text, display: true, details: { tools: [], times } },
 					);
+				}
 			control.showing = true;
 			view.ui.setStatus("remote", `controlling ${slot.name}`);
 			view.ui.notify(`Controlling ${slot.name}. Type as usual; /stop stops its turn; /remote to leave.`, "info");

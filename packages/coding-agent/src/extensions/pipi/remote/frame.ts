@@ -29,6 +29,8 @@ export interface Request {
 	b?: string;
 	/** Files sent with a prompt. */
 	f?: FileRef[];
+	/** Sender's time in ms when it began uploading the files. */
+	u?: number;
 }
 
 export interface Result {
@@ -37,6 +39,23 @@ export interface Result {
 	k: string;
 	s: number;
 	b?: string;
+}
+
+/**
+ * When a turn's message travelled, ms: `up` and `sent` by the sender's clock, the rest by the shared window's.
+ * Typed in that window: only start and end.
+ */
+export interface Times {
+	/** Sender began uploading the files. */
+	up?: number;
+	/** Sender sent the message. */
+	sent?: number;
+	/** The shared window read it. */
+	got?: number;
+	/** The agent got it (files fetched). */
+	start: number;
+	/** The agent finished. */
+	end?: number;
 }
 
 /** One exchange in a shared window: a user message and what the agent did about it. */
@@ -52,6 +71,8 @@ export interface Turn {
 	files?: FileRef[];
 	/** What the agent is doing now, while not done. */
 	stage?: "thinking" | "writing" | "tool";
+	/** Missing from older windows. */
+	at?: Times;
 }
 
 /** A shared window. */
@@ -137,4 +158,37 @@ export function prune(board: Board, now: number): void {
 /** Random id, hex. */
 export function randomId(bytes = 6): string {
 	return randomBytes(bytes).toString("hex");
+}
+
+/** 10:02:01 on this machine's clock. */
+export function clock(ms: number): string {
+	return new Date(ms).toTimeString().slice(0, 8);
+}
+
+/** 850 ms, 12s, 3m05s. */
+export function duration(ms: number): string {
+	if (ms < 1000) return `${Math.max(0, Math.round(ms))} ms`;
+	const s = Math.round(ms / 1000);
+	return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m${String(s % 60).padStart(2, "0")}s`;
+}
+
+/** The user message's times: "sent 10:02:01 (upload 35s) · received 10:02:40 (+2s) · files fetched in 12s". */
+export function sentLine(at: Times | undefined): string {
+	if (!at) return "";
+	if (at.sent === undefined) return `sent ${clock(at.start)}`;
+	const parts = [`sent ${clock(at.sent)}${at.up !== undefined ? ` (upload ${duration(at.sent - at.up)})` : ""}`];
+	if (at.got !== undefined) {
+		// The two clocks differ by a little: a gap below zero says nothing.
+		const lag = at.got - at.sent;
+		parts.push(`received ${clock(at.got)}${lag >= 0 ? ` (+${duration(lag)})` : ""}`);
+		if (at.start - at.got >= 1000) parts.push(`files fetched in ${duration(at.start - at.got)}`);
+	}
+	return parts.join(" · ");
+}
+
+/** The reply's times: "done 10:03:10 (took 30s)", and when it showed up here. */
+export function doneLine(at: Times | undefined, seenHere?: number): string {
+	if (!at?.end) return "";
+	const here = seenHere !== undefined ? ` · here ${clock(seenHere)}` : "";
+	return `done ${clock(at.end)} (took ${duration(at.end - at.start)})${here}`;
 }

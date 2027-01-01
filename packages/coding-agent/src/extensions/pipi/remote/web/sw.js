@@ -1,6 +1,6 @@
 // Keeps the app opening offline. App files: network first so updates show up at once, the cache when offline.
 // Telegram calls are not touched.
-const CACHE = "pipi-v3";
+const CACHE = "pipi-v4";
 const SHELL = ["./", "index.html", "app.js", "style.css", "manifest.webmanifest", "icon.svg", "icon-180.png", "icon-192.png", "icon-512.png"];
 
 self.addEventListener("install", (event) => {

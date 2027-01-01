@@ -10,12 +10,12 @@ import type { Telegram } from "./mailbox.ts";
 
 /** A message or button press from the owner's chat. */
 export type PhoneEvent =
-	| { kind: "text"; id: number; text: string }
+	| { kind: "text"; id: number; text: string /** When it was sent, ms. */; date?: number }
 	| { kind: "pick"; id: number; to: string; callbackId: string };
 
 interface Update {
 	update_id: number;
-	message?: { chat: { id: number }; text?: string };
+	message?: { chat: { id: number }; text?: string; date?: number };
 	callback_query?: { id: string; data?: string; message?: { chat: { id: number } } };
 }
 
@@ -39,7 +39,12 @@ export async function readPhone(
 		next = Math.max(next, update.update_id + 1);
 		// Anyone can write to a bot: only the owner's chat counts.
 		if (update.message?.chat.id === chatId && update.message.text)
-			events.push({ kind: "text", id: update.update_id, text: update.message.text });
+			events.push({
+				kind: "text",
+				id: update.update_id,
+				text: update.message.text,
+				...(update.message.date ? { date: update.message.date * 1000 } : {}),
+			});
 		const query = update.callback_query;
 		if (query?.message?.chat.id === chatId && query.data?.startsWith("to:"))
 			events.push({ kind: "pick", id: update.update_id, to: query.data.slice(3), callbackId: query.id });

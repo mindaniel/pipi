@@ -294,8 +294,8 @@ const control = {
 		this.open.clear();
 	},
 
-	ask(m, b, f) {
-		const request = { k: randomId(), t: Date.now(), m, ...(b === undefined ? {} : { b }), ...(f ? { f } : {}) };
+	ask(m, b, f, u) {
+		const request = { k: randomId(), t: Date.now(), m, ...(b === undefined ? {} : { b }), ...(f ? { f } : {}), ...(u === undefined ? {} : { u }) };
 		this.changed = true;
 		wake();
 		return new Promise((resolve) => this.open.set(request.k, { request, resolve }));
@@ -485,12 +485,43 @@ function scrollDown() {
 	if (main.scrollHeight - main.scrollTop - main.clientHeight < 200) main.scrollTop = main.scrollHeight;
 }
 
-function addUser(text, from) {
+function clock(ms) {
+	return new Date(ms).toTimeString().slice(0, 8);
+}
+
+function duration(ms) {
+	if (ms < 1000) return `${Math.max(0, Math.round(ms))} ms`;
+	const s = Math.round(ms / 1000);
+	return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m${String(s % 60).padStart(2, "0")}s`;
+}
+
+/** Same as sentLine in frame.ts. */
+function sentLine(at) {
+	if (!at) return "";
+	if (at.sent === undefined) return `sent ${clock(at.start)}`;
+	const parts = [`sent ${clock(at.sent)}${at.up !== undefined ? ` (upload ${duration(at.sent - at.up)})` : ""}`];
+	if (at.got !== undefined) {
+		const lag = at.got - at.sent;
+		parts.push(`received ${clock(at.got)}${lag >= 0 ? ` (+${duration(lag)})` : ""}`);
+		if (at.start - at.got >= 1000) parts.push(`files fetched in ${duration(at.start - at.got)}`);
+	}
+	return parts.join(" · ");
+}
+
+/** Same as doneLine in frame.ts. */
+function doneLine(at, seenHere) {
+	if (!at?.end) return "";
+	return `done ${clock(at.end)} (took ${duration(at.end - at.start)})${seenHere ? ` · here ${clock(seenHere)}` : ""}`;
+}
+
+function addUser(text, from, times) {
 	const box = $("messages");
-	if (from && from !== NAME) {
+	const who = from && from !== NAME ? (from === "here" ? `typed on ${control.host()?.name ?? "the PC"}` : `from ${from}`) : "";
+	const head = [who, times].filter(Boolean).join(" · ");
+	if (head) {
 		const label = document.createElement("div");
 		label.className = "from";
-		label.textContent = from === "here" ? `typed on ${control.host()?.name ?? "the PC"}` : `from ${from}`;
+		label.textContent = head;
 		box.append(label);
 	}
 	const el = document.createElement("div");
@@ -509,6 +540,8 @@ function addReply(html) {
 }
 
 const turnEls = new Map();
+/** When each finished turn first showed up here. */
+const seenAt = new Map();
 
 function stageText(turn) {
 	if (turn.stage === "thinking") return "Thinking…";
@@ -519,14 +552,17 @@ function stageText(turn) {
 function showTurn(turn) {
 	let el = turnEls.get(turn.id);
 	if (!el) {
-		addUser(turn.user, turn.from);
+		addUser(turn.user, turn.from, sentLine(turn.at));
 		el = addReply("");
 		turnEls.set(turn.id, el);
 	}
 	const status = turn.done ? "" : stageText(turn);
+	if (turn.done && !seenAt.has(turn.id)) seenAt.set(turn.id, Date.now());
+	const times = turn.done ? doneLine(turn.at, seenAt.get(turn.id)) : "";
 	el.innerHTML =
 		filesHtml(turn.files) +
-		stepsHtml(turn.tools) + markdown(turn.text || (turn.done ? "(no text)" : "")) + (status ? `<div class="status">${esc(status)}</div>` : "");
+		stepsHtml(turn.tools) + markdown(turn.text || (turn.done ? "(no text)" : "")) + (status ? `<div class="status">${esc(status)}</div>` : "") +
+		(times ? `<div class="times">${esc(times)}</div>` : "");
 	fileRefs.set(el, turn.files ?? []);
 	scrollDown();
 }
@@ -538,15 +574,17 @@ $("messages").addEventListener("click", async (event) => {
 	if (!ref) return;
 	const label = button.innerHTML;
 	button.textContent = `Downloading ${ref.name}…`;
+	const began = Date.now();
 	try {
 		const blob = await fetchFile(ref);
+		const took = duration(Date.now() - began);
 		if (IN_APP) window.PipiApp.save(ref.name, await blobBase64(blob), ref.mime);
 		const url = URL.createObjectURL(blob);
 		if (ref.mime.startsWith("image/")) {
 			const img = document.createElement("img");
 			img.src = url;
 			button.replaceWith(img);
-		} else button.innerHTML = label;
+		} else button.innerHTML = `${label} <small>(${took})</small>`;
 		if (!IN_APP) {
 			const a = document.createElement("a");
 			a.href = url;
@@ -622,8 +660,9 @@ async function openChat(id) {
 	setStatus("");
 	if (history.s === 200 && history.b) {
 		for (const entry of JSON.parse(history.b)) {
-			if (entry.role === "user") addUser(entry.text);
-			else addReply(historyReply(entry.text));
+			const times = entry.at ? clock(entry.at) : "";
+			if (entry.role === "user") addUser(entry.text, undefined, times);
+			else addReply(historyReply(entry.text) + (times ? `<div class="times">${times}</div>` : ""));
 		}
 	}
 	control.showing = true;
@@ -703,6 +742,7 @@ $("send-form").onsubmit = async (event) => {
 	$("input").value = "";
 	$("input").style.height = "";
 	const refs = [];
+	const up = files.length ? Date.now() : undefined;
 	try {
 		for (const file of files) refs.push(await sendFile(file, setStatus));
 	} catch (error) {
@@ -713,7 +753,7 @@ $("send-form").onsubmit = async (event) => {
 		return;
 	}
 	setStatus("Sending…");
-	const r = await control.ask("prompt", text, refs.length ? refs : undefined);
+	const r = await control.ask("prompt", text, refs.length ? refs : undefined, up);
 	setStatus(r.s === 200 ? "" : `Not sent: ${r.b ?? r.s}`);
 };
 

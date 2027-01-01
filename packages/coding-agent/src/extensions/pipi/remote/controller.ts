@@ -62,13 +62,15 @@ export class RemoteController {
 	}
 
 	/** Sends one action and waits for the shared window's result. */
-	ask(m: Action, b?: string, f?: FileRef[]): Promise<{ s: number; b?: string }> {
+	/** `u`: when the upload of `f` began. */
+	ask(m: Action, b?: string, f?: FileRef[], u?: number): Promise<{ s: number; b?: string }> {
 		const request: Request = {
 			k: randomId(),
 			t: Date.now(),
 			m,
 			...(b === undefined ? {} : { b }),
 			...(f ? { f } : {}),
+			...(u === undefined ? {} : { u }),
 		};
 		this.changed = true;
 		return new Promise((resolve) => this.open.set(request.k, { request, resolve }));

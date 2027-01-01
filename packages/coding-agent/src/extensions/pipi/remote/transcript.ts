@@ -5,11 +5,14 @@ import { readFileSync } from "node:fs";
 export interface ChatEntry {
 	role: "user" | "assistant";
 	text: string;
+	/** When it was written (the reply: its last message), ms. */
+	at?: number;
 }
 
 interface FileEntry {
 	type?: string;
-	message?: { role?: string; content?: unknown; errorMessage?: string };
+	timestamp?: string;
+	message?: { role?: string; content?: unknown; errorMessage?: string; timestamp?: number };
 }
 
 type Block = { type?: string; text?: string; name?: string; arguments?: unknown };
@@ -40,15 +43,17 @@ export function readTranscript(file: string): ChatEntry[] {
 	const result: ChatEntry[] = [];
 	let texts: string[] = [];
 	let tools: string[] = [];
+	let at: number | undefined;
 	const flush = () => {
 		if (texts.length || tools.length) {
 			const steps = tools.length
 				? `<details><summary>${tools.length} step${tools.length === 1 ? "" : "s"}</summary>\n\n${tools.map((tool) => `- ${tool}`).join("\n")}\n\n</details>\n\n`
 				: "";
-			result.push({ role: "assistant", text: `${steps}${texts.join("\n\n")}`.trim() });
+			result.push({ role: "assistant", text: `${steps}${texts.join("\n\n")}`.trim(), ...(at ? { at } : {}) });
 		}
 		texts = [];
 		tools = [];
+		at = undefined;
 	};
 	for (const line of raw.split("\n")) {
 		if (!line.trim()) continue;
@@ -61,6 +66,7 @@ export function readTranscript(file: string): ChatEntry[] {
 		}
 		if (entry.type !== "message" || !entry.message) continue;
 		const { role, content, errorMessage } = entry.message;
+		const when = entry.message.timestamp ?? (entry.timestamp ? Date.parse(entry.timestamp) : undefined);
 		if (role === "user") {
 			const text = blocks(content)
 				.map((block) => (block.type === "text" ? (block.text ?? "") : ""))
@@ -68,13 +74,14 @@ export function readTranscript(file: string): ChatEntry[] {
 				.trim();
 			if (!text) continue;
 			flush();
-			result.push({ role: "user", text });
+			result.push({ role: "user", text, ...(when ? { at: when } : {}) });
 		} else if (role === "assistant") {
 			for (const block of blocks(content)) {
 				if (block.type === "text" && block.text?.trim()) texts.push(block.text.trim());
 				else if (block.type === "toolCall") tools.push(toolLine(block));
 			}
 			if (errorMessage) texts.push(`**Error:** ${errorMessage}`);
+			if (when) at = when;
 		}
 	}
 	flush();
