@@ -353,3 +353,21 @@ dialog .danger {
 	max-width: 100%;
 	border-radius: 10px;
 }
+
+#app-hint {
+	padding: 10px 14px;
+	background: var(--panel);
+	font-size: 14px;
+	display: flex;
+	flex-wrap: wrap;
+	gap: 8px;
+}
+
+#app-hint[hidden] {
+	display: none;
+}
+
+#app-hint p {
+	margin: 0;
+	width: 100%;
+}

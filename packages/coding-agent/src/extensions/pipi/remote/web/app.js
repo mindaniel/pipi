@@ -104,9 +104,20 @@ async function tg(method, params = {}, form) {
 	}
 }
 
+/** The Android app (remote/android) downloads Telegram files for the page and saves files to Downloads. */
+const IN_APP = navigator.userAgent.includes("pipi-app/");
+
+class BlockedDownload extends Error {}
+
 async function download(fileId) {
 	const file = await tg("getFile", { file_id: fileId });
-	const res = await fetch(`${API}/file/bot${store.token}/${file.file_path}`);
+	let res;
+	try {
+		res = await fetch(`${API}/file/bot${store.token}/${file.file_path}`);
+	} catch {
+		// Telegram's file address sends no CORS header: browsers refuse it, the app does not.
+		throw new BlockedDownload("This browser cannot download from Telegram.");
+	}
 	if (!res.ok) throw new TelegramError(`download HTTP ${res.status}`, res.status);
 	return new Uint8Array(await res.arrayBuffer());
 }
@@ -177,6 +188,13 @@ async function sendFile(file, progress) {
 		if (data.length === 0) break;
 	}
 	return { name: file.name, size: data.length, mime: file.type || "application/octet-stream", parts };
+}
+
+async function blobBase64(blob) {
+	const bytes = new Uint8Array(await blob.arrayBuffer());
+	let s = "";
+	for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+	return btoa(s);
 }
 
 /** Downloads and opens a file the agent sent. */
@@ -358,6 +376,7 @@ async function loop() {
 				await control.tick();
 				setStatus("");
 			} catch (error) {
+				if (error instanceof BlockedDownload) showAppHint();
 				setStatus(error instanceof TelegramError && error.code === 401 ? "The token no longer works." : `Reconnecting… (${error.message})`);
 				await sleep(4000);
 			}
@@ -521,16 +540,19 @@ $("messages").addEventListener("click", async (event) => {
 	button.textContent = `Downloading ${ref.name}…`;
 	try {
 		const blob = await fetchFile(ref);
+		if (IN_APP) window.PipiApp.save(ref.name, await blobBase64(blob), ref.mime);
 		const url = URL.createObjectURL(blob);
 		if (ref.mime.startsWith("image/")) {
 			const img = document.createElement("img");
 			img.src = url;
 			button.replaceWith(img);
 		} else button.innerHTML = label;
-		const a = document.createElement("a");
-		a.href = url;
-		a.download = ref.name;
-		a.click();
+		if (!IN_APP) {
+			const a = document.createElement("a");
+			a.href = url;
+			a.download = ref.name;
+			a.click();
+		}
 	} catch (error) {
 		button.innerHTML = label;
 		setStatus(`Could not download ${ref.name}: ${error.message}`);
@@ -540,6 +562,13 @@ $("messages").addEventListener("click", async (event) => {
 function showBusy(host) {
 	$("stop").hidden = !host.busy;
 	$("subtitle").textContent = `${host.busy ? "working · " : ""}${host.info}`;
+}
+
+/** In a browser that refuses Telegram downloads: offer the Android app, handing it the token. */
+function showAppHint() {
+	if (IN_APP || !$("app-hint").hidden) return;
+	$("open-app").href = `pipi://open#t=${encodeURIComponent(store.token)}`;
+	$("app-hint").hidden = false;
 }
 
 function setStatus(text) {
@@ -625,10 +654,16 @@ $("setup-form").onsubmit = async (event) => {
 	$("setup-error").textContent = "";
 	try {
 		await connect($("token").value.trim());
-		await start();
 	} catch (error) {
 		store.token = "";
 		$("setup-error").textContent = error.message;
+		return;
+	}
+	try {
+		await start();
+	} catch (error) {
+		if (error instanceof BlockedDownload) showAppHint();
+		setStatus(error.message);
 	}
 };
 
@@ -745,6 +780,7 @@ async function boot() {
 		await start();
 	} catch (error) {
 		screen("chats");
+		if (error instanceof BlockedDownload) showAppHint();
 		setStatus(error.message);
 	}
 }
