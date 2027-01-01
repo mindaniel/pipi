@@ -3,7 +3,8 @@
 // Same protocol as clinemin's bridge, so the existing phone app keeps working: an issue is a chat, its body
 // the first message; a comment from an allowed user is a message; the bridge's own comments start with a
 // hidden `<!-- minh {...} -->` marker; an `<!-- minh-options {...} -->` line picks provider, model and folder;
-// `/stop` stops the running turn. Each chat runs in its own pipi RPC worker. The settings and the sealed
+// `/stop` stops the running turn. Each chat runs in its own pipi RPC worker. Terminal chats are copied to issues
+// too (mirror.ts); a phone message in the chat open in the bridge's window goes into that window. The settings and the sealed
 // token come from clinemin's ~/.minh-mobile/config.json; pipi keeps its own progress in ~/.pipi/phone.json.
 //
 // Run it with `/phone on` in a pipi window, or `pipi --phone` to keep a bridge running.
@@ -11,7 +12,17 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { getSessionsDir } from "../../../config.ts";
 import type { ExtensionAPI, ExtensionContext } from "../../../core/extensions/types.ts";
+import {
+	describeChat,
+	type LocalChat,
+	lastEntryId,
+	listSessionFiles,
+	type MirrorEntry,
+	readTranscript,
+	settled,
+} from "./mirror.ts";
 import { askWorker, type RpcWorker, startRpcWorker } from "./rpc-worker.ts";
 import { unseal } from "./secrets.ts";
 
@@ -23,6 +34,14 @@ const STATE_FILE = path.join(os.homedir(), ".pipi", "phone.json");
 const API = "https://api.github.com";
 const MAX_COMMENT_CHARS = 60_000;
 const OPTIONS_REFRESH_MS = 30 * 60_000;
+const MIRROR_EVERY_MS = 20_000;
+/** A terminal chat's last reply is copied once its file has been still this long. */
+const MIRROR_QUIET_MS = 15_000;
+/** GitHub writes per round, to stay within its limits. */
+const MIRROR_WRITES = 10;
+const MIRROR_DAYS = 7;
+const MIRROR_BACKFILL_CHATS = 15;
+const MIRROR_BACKFILL_ENTRIES = 6;
 
 interface BridgeConfig {
 	repo: string;
@@ -33,6 +52,7 @@ interface BridgeConfig {
 	provider?: string;
 	model?: string;
 	pollSeconds: number;
+	mirrorTerminal: boolean;
 }
 
 interface ChatOptions {
@@ -47,7 +67,16 @@ interface BridgeState {
 	lastCommentId: number;
 	commentsSince: string;
 	openedIssues: number[];
-	chats: Record<string, { options?: ChatOptions; closed?: boolean }>;
+	/** `sessionFile` is set for a mirrored terminal chat: phone messages continue that session. */
+	chats: Record<string, { options?: ChatOptions; closed?: boolean; sessionFile?: string }>;
+	/** Terminal chats by session id: their issue and the last entry copied there. */
+	mirrors?: Record<string, { issue: number; file: string; lastId: string }>;
+}
+
+/** The pipi window the bridge runs in; replaced when that window switches sessions. */
+interface Host {
+	pi: ExtensionAPI;
+	ctx: ExtensionContext;
 }
 
 interface Issue {
@@ -78,6 +107,7 @@ interface PhoneSettings {
 	model?: string;
 	cwd?: string;
 	siteUrl?: string;
+	mirrorTerminal?: boolean;
 }
 
 const SETTINGS_FILE = path.join(os.homedir(), ".pipi", "phone-settings.json");
@@ -122,16 +152,24 @@ async function showQr(ctx: ExtensionContext, url: string): Promise<void> {
 	});
 }
 
+// Kept across /new and /resume, which load the extension again for the new session.
+let bridge: Bridge | undefined;
+
 /** Registers /phone and --phone. */
 export function registerPhone(pi: ExtensionAPI): void {
-	let bridge: Bridge | undefined;
 	pi.registerFlag("phone", { description: "Run the phone bridge (chats from the phone app)", type: "boolean" });
 	pi.on("session_start", async (_event, ctx) => {
-		if (pi.getFlag("phone") === true && !bridge) bridge = startBridge(ctx);
+		if (bridge) bridge.host = { pi, ctx };
+		else if (pi.getFlag("phone") === true) bridge = startBridge({ pi, ctx });
 	});
-	pi.on("session_shutdown", async () => {
-		bridge?.stop();
-		bridge = undefined;
+	pi.on("session_shutdown", async (event) => {
+		if (event.reason === "quit" || event.reason === "reload") {
+			bridge?.stop();
+			bridge = undefined;
+		} else if (bridge) {
+			// The old context is no longer usable; session_start brings the new one.
+			bridge.host = undefined;
+		}
 	});
 	pi.registerCommand("phone", {
 		description: "Phone app bridge: start or stop it, pick its model and folder, show the QR code",
@@ -144,7 +182,7 @@ export function registerPhone(pi: ExtensionAPI): void {
 					bridge = undefined;
 					ctx.ui.notify("Phone bridge off.", "info");
 				} else if (!bridge) {
-					bridge = startBridge(ctx);
+					bridge = startBridge({ pi, ctx });
 					if (bridge) await showQr(ctx, siteUrl(readSettings()));
 				}
 				return;
@@ -158,13 +196,20 @@ export function registerPhone(pi: ExtensionAPI): void {
 				const folder = `Folder for new phone chats: ${settings.cwd ?? "the one from the phone setup"}`;
 				const qr = `Show the QR code (${url || "no address yet"})`;
 				const address = "Change the phone app address";
+				const mirroring = settings.mirrorTerminal !== false;
+				const mirror = `Show terminal chats on the phone: ${mirroring ? "on" : "off"}`;
 				const picked = await ctx.ui.select(
 					`Phone bridge: ${bridge ? `on, watching ${bridge.config.repo}` : "off"}`,
-					[bridge ? STOP : START, model, folder, qr, address],
+					[bridge ? STOP : START, mirror, model, folder, qr, address],
 				);
 				if (picked === undefined) return;
+				if (picked === mirror) {
+					saveSettings({ ...settings, mirrorTerminal: !mirroring });
+					if (bridge) bridge.config.mirrorTerminal = !mirroring;
+					continue;
+				}
 				if (picked === START) {
-					bridge = startBridge(ctx);
+					bridge = startBridge({ pi, ctx });
 					if (bridge) await showQr(ctx, url);
 					return;
 				}
@@ -203,7 +248,8 @@ export function registerPhone(pi: ExtensionAPI): void {
 	});
 }
 
-function startBridge(ctx: ExtensionContext): Bridge | undefined {
+function startBridge(host: Host): Bridge | undefined {
+	const { ctx } = host;
 	let config: BridgeConfig;
 	try {
 		config = loadConfig();
@@ -211,10 +257,10 @@ function startBridge(ctx: ExtensionContext): Bridge | undefined {
 		ctx.ui.notify(`Phone bridge: ${error instanceof Error ? error.message : String(error)}`, "error");
 		return undefined;
 	}
-	const bridge = new Bridge(config, ctx);
-	void bridge.run();
+	const started = new Bridge(config, host);
+	void started.run();
 	ctx.ui.notify(`Phone bridge on: watching ${config.repo}.`, "info");
-	return bridge;
+	return started;
 }
 
 /** Reads the phone setup; the token is unsealed in memory only (Windows DPAPI, as clinemin sealed it). */
@@ -234,12 +280,16 @@ function loadConfig(): BridgeConfig {
 		provider: settings.provider ?? raw.provider,
 		model: settings.provider ? settings.model : raw.model,
 		pollSeconds: Math.max(3, raw.pollSeconds ?? 5),
+		mirrorTerminal: settings.mirrorTerminal ?? raw.mirrorTerminal !== false,
 	};
 }
 
 class Bridge {
 	readonly config: BridgeConfig;
-	private readonly ctx: ExtensionContext;
+	host: Host | undefined;
+	private mirroredAt = 0;
+	/** Texts the phone put into this window, so the copier does not post them back. */
+	private readonly injected: { sessionFile: string; text: string }[] = [];
 	private state: BridgeState;
 	private stopped = false;
 	private readonly workers = new Map<number, { worker: RpcWorker; key: string }>();
@@ -247,9 +297,9 @@ class Bridge {
 	private readonly running = new Map<number, AbortController>();
 	private optionsPublishedAt = 0;
 
-	constructor(config: BridgeConfig, ctx: ExtensionContext) {
+	constructor(config: BridgeConfig, host: Host) {
 		this.config = config;
-		this.ctx = ctx;
+		this.host = host;
 		this.state = readState();
 	}
 
@@ -263,18 +313,29 @@ class Bridge {
 	async run(): Promise<void> {
 		while (!this.stopped) {
 			try {
-				if (Date.now() - this.optionsPublishedAt > OPTIONS_REFRESH_MS) await this.publishOptions();
-				await this.tick();
+				// No host for a moment while the window switches sessions.
+				if (this.host) {
+					if (Date.now() - this.optionsPublishedAt > OPTIONS_REFRESH_MS) await this.publishOptions();
+					await this.tick();
+					if (this.config.mirrorTerminal && Date.now() - this.mirroredAt >= MIRROR_EVERY_MS) {
+						this.mirroredAt = Date.now();
+						await this.syncMirrors();
+					}
+				}
 			} catch (error) {
-				this.ctx.ui.setStatus("phone", `phone: ${error instanceof Error ? error.message : String(error)}`);
+				this.host?.ctx.ui.setStatus("phone", `phone: ${error instanceof Error ? error.message : String(error)}`);
 				await sleep(15_000);
 			}
 			await sleep(this.config.pollSeconds * 1000);
 		}
-		this.ctx.ui.setStatus("phone", undefined);
+		this.host?.ctx.ui.setStatus("phone", undefined);
 	}
 
+	/** Last answer of each GET: asked again with its ETag, an unchanged one costs nothing of GitHub's rate limit. */
+	private readonly cache = new Map<string, { etag: string; data: unknown }>();
+
 	private async gh<T>(method: string, route: string, body?: unknown): Promise<T> {
+		const cached = method === "GET" ? this.cache.get(route) : undefined;
 		const res = await fetch(`${API}${route}`, {
 			method,
 			headers: {
@@ -282,24 +343,35 @@ class Bridge {
 				Accept: "application/vnd.github+json",
 				"User-Agent": "pipi-phone",
 				...(body ? { "Content-Type": "application/json" } : {}),
+				...(cached ? { "If-None-Match": cached.etag } : {}),
 			},
 			body: body ? JSON.stringify(body) : undefined,
 			signal: AbortSignal.timeout(30_000),
 		});
+		if (cached && res.status === 304) return cached.data as T;
 		if (!res.ok) throw new Error(`GitHub ${method} ${route.split("?")[0]}: ${res.status}`);
-		return (res.status === 204 ? undefined : await res.json()) as T;
+		const data = (res.status === 204 ? undefined : await res.json()) as T;
+		const etag = method === "GET" ? res.headers.get("etag") : null;
+		if (etag) {
+			// Only the routes in use now: the comments route changes with its `since`.
+			if (this.cache.size > 20) this.cache.clear();
+			this.cache.set(route, { etag, data });
+		}
+		return data;
 	}
 
 	/** Publishes .minh/options.json: the providers, models and folders the phone can pick (never keys). */
 	private async publishOptions(): Promise<void> {
+		const ctx = this.host?.ctx;
+		if (!ctx) return;
 		this.optionsPublishedAt = Date.now();
 		const byProvider = new Map<string, { id: string; name: string }[]>();
-		for (const model of this.ctx.modelRegistry.getAvailable()) {
+		for (const model of ctx.modelRegistry.getAvailable()) {
 			const list = byProvider.get(model.provider) ?? [];
 			list.push({ id: model.id, name: model.name || model.id });
 			byProvider.set(model.provider, list);
 		}
-		const current = this.ctx.model;
+		const current = ctx.model;
 		const catalog = {
 			defaults: {
 				provider: this.config.provider ?? current?.provider,
@@ -338,7 +410,8 @@ class Bridge {
 		for (const comment of comments) this.onComment(comment);
 		// A minute back, so a comment GitHub indexes late is still seen next time (ids skip repeats).
 		const next = new Date(Date.now() - 60_000).toISOString();
-		if (next > this.state.commentsSince) this.state.commentsSince = next;
+		// Moved only after news, so that a quiet chat repo is asked the same question and answers "unchanged".
+		if (comments.length > 0 && next > this.state.commentsSince) this.state.commentsSince = next;
 		writeState(this.state);
 	}
 
@@ -382,9 +455,111 @@ class Bridge {
 		}
 		if (/^\/stop$/i.test(comment.body.trim())) {
 			this.running.get(issue)?.abort();
+			if (this.isOpenHere(issue)) this.host?.ctx.abort();
 			return;
 		}
-		this.enqueue(issue, comment.body);
+		// A chat open in this window is answered by this window, and the copier posts the reply.
+		if (this.isOpenHere(issue)) this.sendHere(issue, comment.body);
+		else this.enqueue(issue, comment.body);
+	}
+
+	private isOpenHere(issue: number): boolean {
+		const file = this.state.chats[issue]?.sessionFile;
+		const open = this.host?.ctx.sessionManager.getSessionFile();
+		return !!file && !!open && path.resolve(open) === path.resolve(file);
+	}
+
+	private sendHere(issue: number, text: string): void {
+		const sessionFile = this.state.chats[issue]?.sessionFile;
+		if (!this.host || !sessionFile) return;
+		this.injected.push({ sessionFile: path.resolve(sessionFile), text: text.trim() });
+		this.host.pi.sendUserMessage(text, { deliverAs: "followUp" });
+	}
+
+	/** Copies new messages of terminal chats into their issues, creating the issue for a new chat. */
+	private async syncMirrors(now = Date.now()): Promise<void> {
+		this.state.mirrors ??= {};
+		const mirrors = this.state.mirrors;
+		const open = this.host?.ctx.sessionManager.getSessionFile();
+		const openFile = open ? path.resolve(open) : undefined;
+		const busy = this.host ? !this.host.ctx.isIdle() : true;
+		const files = listSessionFiles(getSessionsDir(), now - MIRROR_DAYS * 86_400_000, openFile ? [openFile] : []);
+		const known = new Map(Object.values(mirrors).map((mirror) => [path.resolve(mirror.file), mirror]));
+		const fresh = [...files].filter(([file]) => !known.has(file)).sort((a, b) => b[1] - a[1]);
+		const wanted = [...[...files].filter(([file]) => known.has(file)), ...fresh.slice(0, MIRROR_BACKFILL_CHATS)];
+		let budget = MIRROR_WRITES;
+		for (const [file, updatedMs] of wanted) {
+			if (budget <= 0 || this.stopped) break;
+			const still = file === openFile ? !busy : now - updatedMs >= MIRROR_QUIET_MS;
+			let mirror = known.get(file);
+			let entries: MirrorEntry[];
+			if (!mirror) {
+				const chat = describeChat(file, updatedMs);
+				if (!chat) continue;
+				const all = readTranscript(file) ?? [];
+				const ready = still ? all : settled(all);
+				const first = ready[0];
+				if (first?.role !== "user") continue;
+				mirror = await this.createMirror(chat, first);
+				mirrors[chat.id] = mirror;
+				writeState(this.state);
+				budget--;
+				entries = ready.slice(1);
+				if (entries.length > MIRROR_BACKFILL_ENTRIES) {
+					entries = entries.slice(-MIRROR_BACKFILL_ENTRIES);
+					await this.comment(mirror.issue, { kind: "notice" }, "_Earlier messages are in the terminal chat._");
+					budget--;
+				}
+			} else {
+				// A turn the phone is running in this chat is already written to its issue.
+				if (this.running.has(mirror.issue)) continue;
+				const after = readTranscript(file, mirror.lastId);
+				// Archived on the phone, or the copied entry is gone: catch up without writing.
+				if (!after || this.state.chats[mirror.issue]?.closed) {
+					mirror.lastId = lastEntryId(file) ?? mirror.lastId;
+					continue;
+				}
+				entries = still ? after : settled(after);
+			}
+			for (const entry of entries) {
+				if (budget <= 0 || this.stopped) break;
+				const sent =
+					entry.role === "user"
+						? this.injected.findIndex((item) => item.sessionFile === file && item.text === entry.text)
+						: -1;
+				if (sent >= 0) this.injected.splice(sent, 1);
+				else {
+					const marker = entry.role === "user" ? { kind: "user" } : { kind: "reply", state: "done" };
+					await this.comment(mirror.issue, marker, clip(entry.text));
+					budget--;
+				}
+				mirror.lastId = entry.lastId;
+				writeState(this.state);
+			}
+		}
+		writeState(this.state);
+	}
+
+	private async createMirror(chat: LocalChat, first: MirrorEntry) {
+		const options = {
+			...(chat.provider ? { provider: chat.provider, model: chat.model } : {}),
+			...(chat.cwd ? { cwd: chat.cwd } : {}),
+		};
+		const title = (chat.name ?? first.text).replace(/\s+/g, " ").trim().slice(0, 80);
+		const issue = await this.gh<{ number: number }>("POST", `/repos/${this.config.repo}/issues`, {
+			title,
+			body: `<!-- minh-options ${JSON.stringify(options)} -->\n${clip(first.text)}`,
+		});
+		// Known before the next round, so the issue's text is not run as a new phone chat.
+		this.state.openedIssues.push(issue.number);
+		this.state.chats[issue.number] = { options, sessionFile: chat.file };
+		return { issue: issue.number, file: chat.file, lastId: first.lastId };
+	}
+
+	private async comment(issue: number, marker: Record<string, unknown>, text: string): Promise<void> {
+		await this.gh("POST", `/repos/${this.config.repo}/issues/${issue}/comments`, {
+			body: withMarker(marker, text),
+		});
 	}
 
 	/** Turns in one chat run one after another; chats run side by side. */
@@ -398,9 +573,10 @@ class Bridge {
 
 	private async runTurn(issue: number, text: string): Promise<void> {
 		const options = this.state.chats[issue]?.options ?? {};
+		const sessionFile = this.state.chats[issue]?.sessionFile;
 		// The phone's pick, else the /phone box's, else this session's own model.
-		const provider = options.provider ?? this.config.provider ?? this.ctx.model?.provider;
-		const model = options.provider ? options.model : (this.config.model ?? this.ctx.model?.id);
+		const provider = options.provider ?? this.config.provider ?? this.host?.ctx.model?.provider;
+		const model = options.provider ? options.model : (this.config.model ?? this.host?.ctx.model?.id);
 		const cwd = path.resolve(this.config.cwd, options.cwd ?? ".");
 		if (options.createFolder) mkdirSync(cwd, { recursive: true });
 		const key = `${provider}|${model}|${cwd}`;
@@ -418,6 +594,7 @@ class Bridge {
 					model,
 					cwd,
 					sessionDir: path.join(os.homedir(), ".pipi", "phone-sessions", String(issue)),
+					sessionFile,
 				}),
 			};
 			this.workers.set(issue, entry);
@@ -437,6 +614,14 @@ class Bridge {
 				? "_Stopped._"
 				: `**Error:** ${error instanceof Error ? error.message : String(error)}`;
 		} finally {
+			if (sessionFile) {
+				// The terminal may add to this chat next, so the next phone turn reads the file afresh.
+				entry.worker.child.kill();
+				this.workers.delete(issue);
+				const mirror = Object.values(this.state.mirrors ?? {}).find((item) => item.issue === issue);
+				if (mirror) mirror.lastId = lastEntryId(sessionFile) ?? mirror.lastId;
+				writeState(this.state);
+			}
 			this.running.delete(issue);
 		}
 		await this.writeReply(issue, comment.id, reply || "_(no reply)_", state);
@@ -458,6 +643,12 @@ class Bridge {
 			else await this.gh("POST", `/repos/${this.config.repo}/issues/${issue}/comments`, { body });
 		}
 	}
+}
+
+function clip(text: string): string {
+	return text.length > MAX_COMMENT_CHARS
+		? `${text.slice(0, MAX_COMMENT_CHARS)}\n\n_…cut; the rest is in the terminal chat._`
+		: text;
 }
 
 function withMarker(marker: Record<string, unknown>, text: string): string {

@@ -24,8 +24,11 @@ export function startRpcWorker(options: {
 	model?: string;
 	sessionDir: string;
 	cwd: string;
+	/** An existing session to continue. */
+	sessionFile?: string;
 }): RpcWorker {
 	const args = [process.argv[1] ?? "", "--mode", "rpc", "--session-dir", options.sessionDir];
+	if (options.sessionFile) args.push("--session", options.sessionFile);
 	if (options.provider) args.push("--provider", options.provider);
 	if (options.model) args.push("--model", options.model);
 	const child = spawn(process.execPath, args, {
