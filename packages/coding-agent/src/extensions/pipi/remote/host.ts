@@ -5,12 +5,12 @@
 // writes close together can lose one of them; the loser sees its slot older than its own copy on the next read
 // and writes again. An attached PC's requests sit in its slot until this window's results for them show up.
 
-import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { ImageContent } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "../../../core/extensions/types.ts";
+import { isRestarting, restartPipi } from "../restart.ts";
 import { findCheckout, updatePipi } from "../update.ts";
 import { dropFile, fetchFile, mimeOf, saveUnique, sendFile } from "./files.ts";
 import {
@@ -70,39 +70,6 @@ const PHONE_STALE_MS = 3 * 60_000;
 /** Replies to messages typed elsewhere go to the phone while it sent something this recently. */
 const PHONE_ACTIVE_MS = 15 * 60_000;
 const TYPING_EVERY_MS = 5000;
-/** Carries a window's board id into the pipi it restarts as, so PCs controlling it stay connected. */
-const ID_ENV = "PIPI_REMOTE_ID";
-
-/** This window's board id: the one it had before an update restart, else a new one. */
-function boardId(): string {
-	const kept = process.env[ID_ENV];
-	delete process.env[ID_ENV];
-	return kept || randomId();
-}
-
-/**
- * Restarts pipi in this terminal once this process exits: the same command, reopening this chat's file and
- * sharing it again (--remote) under the same board id.
- */
-function relaunchOnExit(id: string, sessionFile: string | undefined): void {
-	const args: string[] = [];
-	const given = process.argv.slice(2);
-	for (let i = 0; i < given.length; i++) {
-		const arg = given[i];
-		if (arg === "--session" || arg === "--fork") i++;
-		else if (!["-c", "--continue", "-r", "--resume", "--remote"].includes(arg)) args.push(arg);
-	}
-	args.push(...(sessionFile ? ["--session", sessionFile] : ["-c"]), "--remote");
-	process.once("exit", () => {
-		// Synchronous on purpose: the old process waits, holding nothing of the terminal, until the new one ends.
-		const child = spawnSync(process.execPath, [...process.execArgv, process.argv[1], ...args], {
-			stdio: "inherit",
-			env: { ...process.env, [ID_ENV]: id },
-		});
-		process.exitCode = child.status ?? 0;
-	});
-}
-
 type Block = { type?: string; text?: string };
 
 function toolLine(name: string, args: unknown): string {
@@ -122,7 +89,8 @@ function messageText(message: { content?: unknown; errorMessage?: string }): str
 }
 
 export class RemoteHost {
-	readonly id = boardId();
+	/** This chat's id on the board: kept with the chat (remote/store.ts), so it stays the same across restarts. */
+	readonly id: string;
 	pi: ExtensionAPI;
 	ctx: ExtensionContext | undefined;
 	private readonly mailbox: Mailbox;
@@ -130,8 +98,6 @@ export class RemoteHost {
 	private readonly seen = new SeenStore();
 	private stopped = false;
 	private updating = false;
-	/** Restarting after an update: the slot stays on the board for the new process. */
-	private restarting = false;
 	private v = 0;
 	private results: { result: Result; at: number }[] = [];
 	private turns: Turn[] = [];
@@ -148,7 +114,8 @@ export class RemoteHost {
 	/** Who sent the prompts not yet seen by the input event, oldest first. */
 	private readonly senders: { name: string; text: string; at: Omit<Times, "start"> }[] = [];
 
-	constructor(pi: ExtensionAPI, ctx: ExtensionContext, mailbox: Mailbox, now: () => number = Date.now) {
+	constructor(id: string, pi: ExtensionAPI, ctx: ExtensionContext, mailbox: Mailbox, now: () => number = Date.now) {
+		this.id = id;
 		this.pi = pi;
 		this.ctx = ctx;
 		this.mailbox = mailbox;
@@ -158,7 +125,8 @@ export class RemoteHost {
 	/** Takes this window off the board. */
 	async stop(): Promise<void> {
 		this.stopped = true;
-		if (this.restarting) return;
+		// Restarting after an update: the slot stays on the board for the new process.
+		if (isRestarting()) return;
 		await this.mailbox.read().catch(() => false);
 		const board = this.mailbox.board;
 		if (!board.hosts[this.id]) return;
@@ -499,10 +467,7 @@ export class RemoteHost {
 		);
 		if (!canRestart || !ctx) return;
 		setTimeout(() => {
-			if (!ctx.isIdle()) return;
-			this.restarting = true;
-			relaunchOnExit(this.id, ctx.sessionManager.getSessionFile());
-			ctx.shutdown();
+			if (ctx.isIdle()) restartPipi(ctx);
 		}, RESTART_AFTER_MS);
 	}
 

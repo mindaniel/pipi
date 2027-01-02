@@ -1,13 +1,19 @@
 // /remote: share this chat so another PC can control it, or control a chat shared on another PC, in this
 // same window: you type as usual, its messages show as usual. Both PCs only need the same Telegram bot token;
-// `pipi --remote` shares the window at start.
+// `pipi --remote` shares the window at start. Each chat keeps its setting (shared, or controlling which chat):
+// opening the chat again, or the restart after /update, turns it back on.
 
 import { readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Container, Markdown, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "../../../core/extensions/types.ts";
+import type {
+	ExtensionAPI,
+	ExtensionCommandContext,
+	ExtensionContext,
+	ReplacedSessionContext,
+} from "../../../core/extensions/types.ts";
 import { UserMessageComponent } from "../../../modes/interactive/components/user-message.ts";
 import { getMarkdownTheme } from "../../../modes/interactive/theme/theme.ts";
 import { controlling, getControlling, setControlling } from "./control-state.ts";
@@ -17,7 +23,7 @@ import { boardKey, clock, doneLine, duration, type FileRef, randomId, sentLine, 
 import { RemoteHost } from "./host.ts";
 import { Mailbox, Telegram } from "./mailbox.ts";
 import { readBeacon, saveBeacon } from "./phone.ts";
-import { loadBot, readRemote, saveBot, writeRemote } from "./store.ts";
+import { type ChatRemote, chatRemote, loadBot, readRemote, saveBot, setChatRemote, writeRemote } from "./store.ts";
 
 const LIVE_WIDGET = "remote-live";
 const QR_WIDGET = "remote-qr";
@@ -29,6 +35,11 @@ const REPLY = "remote-reply";
 
 // Kept across /new and /resume, which load the extension again for the new session.
 let host: RemoteHost | undefined;
+/** `--remote` shares the first chat only; later chats follow their own setting. */
+let started = false;
+
+/** What a controlled chat is shown in: the window after /remote, or a reopened chat. */
+type View = Pick<ReplacedSessionContext, "ui" | "sessionManager" | "sendMessage">;
 
 export function registerRemote(pi: ExtensionAPI): void {
 	pi.registerFlag("remote", { description: "Share this chat for /remote on another PC", type: "boolean" });
@@ -53,11 +64,20 @@ export function registerRemote(pi: ExtensionAPI): void {
 	});
 
 	pi.on("session_start", async (_event, ctx) => {
-		if (host) {
+		const kept = chatRemote(ctx.sessionManager.getSessionFile());
+		const first = !started;
+		started = true;
+		if (host && kept?.kind === "share" && kept.id === host.id) {
 			host.pi = pi;
 			host.ctx = ctx;
 			fileTool(pi, true);
-		} else if (pi.getFlag("remote") === true) share(pi, ctx);
+			return;
+		}
+		// Another chat: sharing is per chat.
+		await host?.stop();
+		host = undefined;
+		if (kept?.kind === "share" || (!kept && first && pi.getFlag("remote") === true)) share(pi, ctx, kept?.id);
+		else if (kept?.kind === "control") void reconnect(pi, ctx, kept);
 	});
 	pi.on("session_shutdown", async (event) => {
 		if (event.reason === "quit" || event.reason === "reload") {
@@ -130,13 +150,14 @@ function fileTool(pi: ExtensionAPI, on: boolean): void {
 	pi.setActiveTools(on ? [...active, SEND_FILE] : active);
 }
 
-function share(pi: ExtensionAPI, ctx: ExtensionContext): void {
+function share(pi: ExtensionAPI, ctx: ExtensionContext, id?: string): void {
 	const box = mailbox();
 	if (!box) {
 		ctx.ui.notify("Remote: paste the bot token first (/remote).", "error");
 		return;
 	}
-	host = new RemoteHost(pi, ctx, box);
+	host = new RemoteHost(id ?? randomId(), pi, ctx, box);
+	setChatRemote(ctx.sessionManager.getSessionFile(), { kind: "share", id: host.id });
 	void host.run();
 	fileTool(pi, true);
 	// PCs set up before the chat id was kept in the bot: leave it there now, for the next PC.
@@ -170,6 +191,7 @@ async function remoteMenu(pi: ExtensionAPI, ctx: ExtensionCommandContext): Promi
 			await host.stop();
 			host = undefined;
 			fileTool(pi, false);
+			setChatRemote(ctx.sessionManager.getSessionFile(), undefined);
 			ctx.ui.notify("This chat is no longer shared.", "info");
 		} else {
 			share(pi, ctx);
@@ -182,6 +204,7 @@ async function remoteMenu(pi: ExtensionAPI, ctx: ExtensionCommandContext): Promi
 	else if (picked === LEAVE && controller) {
 		await controller.control.stop();
 		setControlling(undefined);
+		setChatRemote(ctx.sessionManager.getSessionFile(), undefined);
 		ctx.ui.setWidget(LIVE_WIDGET, undefined);
 		ctx.ui.notify("Stopped controlling. This window is yours again (/new for a fresh chat).", "info");
 	} else if (picked === TOKEN && (await setupBot(ctx))) ctx.ui.notify("Bot token saved.", "info");
@@ -267,71 +290,105 @@ async function control(pi: ExtensionAPI, ctx: ExtensionCommandContext): Promise<
 			sessionManager.appendSessionInfo(`Remote: ${slot.name}`);
 		},
 		withSession: async (view) => {
-			const live = (turn: Turn) => {
-				const lines = turn.text.split("\n").filter(Boolean).slice(-6);
-				const doing =
-					turn.stage === "thinking"
-						? "is thinking…"
-						: turn.stage === "tool"
-							? `is running ${turn.tools.at(-1) ?? "a tool"}…`
-							: "is writing…";
-				view.ui.setWidget(LIVE_WIDGET, [`${slot.name} ${doing}  (/stop stops it)`, ...lines]);
-			};
-			// Sent after the view may be gone (left with /new): nothing to show it in then.
-			const post = (message: Parameters<typeof view.sendMessage>[0]) =>
-				view.sendMessage(message).catch(() => undefined);
-			const turnView: TurnView = {
-				started: (turn) => {
-					view.ui.setWidget(LIVE_WIDGET, undefined);
-					void post({
-						customType: USER,
-						content: turn.user,
-						display: true,
-						details: { from: turn.from, times: sentLine(turn.at) },
-					});
-				},
-				progress: live,
-				finished: (turn) => {
-					view.ui.setWidget(LIVE_WIDGET, undefined);
-					void post({
-						customType: REPLY,
-						content: turn.text || "(no text)",
-						display: true,
-						details: { tools: turn.tools, times: doneLine(turn.at, Date.now()) },
-					});
-					for (const ref of turn.files ?? []) {
-						const began = Date.now();
-						void fetchFile(box.tg, box.key, ref)
-							.then((data) => {
-								const saved = saveUnique(DOWNLOADS, ref.name, data);
-								const took = duration(Date.now() - began);
-								view.ui.notify(`${slot.name} sent ${ref.name}: saved to ${saved} (${took})`, "info");
-							})
-							.catch((error: Error) => view.ui.notify(`Could not fetch ${ref.name}: ${error.message}`, "error"));
-					}
-				},
-				trouble: (message) => view.ui.setStatus("remote", `remote: ${message}`),
-			};
-			const control = new RemoteController(box, deviceId, hostId, turnView);
-			setControlling({ control, sessionId: view.sessionManager.getSessionId(), name: slot.name });
-			void control.run();
-			view.ui.setWidget(LIVE_WIDGET, [`Connecting to ${slot.name}…`]);
-			const history = await control.ask("history");
-			view.ui.setWidget(LIVE_WIDGET, undefined);
-			if (history.s === 200 && history.b)
-				for (const entry of JSON.parse(history.b) as { role: string; text: string; at?: number }[]) {
-					const times = entry.at ? clock(entry.at) : "";
-					await view.sendMessage(
-						entry.role === "user"
-							? { customType: USER, content: entry.text, display: true, details: { from: slot.name, times } }
-							: { customType: REPLY, content: entry.text, display: true, details: { tools: [], times } },
-					);
-				}
-			control.showing = true;
-			view.ui.setStatus("remote", `controlling ${slot.name}`);
-			view.ui.notify(`Controlling ${slot.name}. Type as usual; /stop stops its turn; /remote to leave.`, "info");
+			setChatRemote(view.sessionManager.getSessionFile(), { kind: "control", host: hostId, name: slot.name });
+			await attach(view, box, deviceId, hostId, slot.name, 0);
 		},
 	});
+}
+
+/** A chat that controlled another PC's chat, opened again: connects to it again, showing what it missed. */
+async function reconnect(
+	pi: ExtensionAPI,
+	ctx: ExtensionContext,
+	kept: Extract<ChatRemote, { kind: "control" }>,
+): Promise<void> {
+	const box = mailbox();
+	if (!box) return;
+	const data = readRemote();
+	const deviceId = data.deviceId ?? randomId(4);
+	if (!data.deviceId) writeRemote({ ...data, deviceId });
+	await getControlling()?.control.stop();
+	const since = Date.parse(ctx.sessionManager.getLeafEntry()?.timestamp ?? "") || 0;
+	const view: View = {
+		ui: ctx.ui,
+		sessionManager: ctx.sessionManager,
+		sendMessage: async (message) => pi.sendMessage(message),
+	};
+	await attach(view, box, deviceId, kept.host, kept.name, since);
+}
+
+/** Shows the chat `hostId` in `view` and sends what is typed there to it; its history after `since` comes first. */
+async function attach(
+	view: View,
+	box: Mailbox,
+	deviceId: string,
+	hostId: string,
+	name: string,
+	since: number,
+): Promise<void> {
+	const live = (turn: Turn) => {
+		const lines = turn.text.split("\n").filter(Boolean).slice(-6);
+		const doing =
+			turn.stage === "thinking"
+				? "is thinking…"
+				: turn.stage === "tool"
+					? `is running ${turn.tools.at(-1) ?? "a tool"}…`
+					: "is writing…";
+		view.ui.setWidget(LIVE_WIDGET, [`${name} ${doing}  (/stop stops it)`, ...lines]);
+	};
+	// Sent after the view may be gone (left with /new): nothing to show it in then.
+	const post = (message: Parameters<typeof view.sendMessage>[0]) => view.sendMessage(message).catch(() => undefined);
+	const turnView: TurnView = {
+		started: (turn) => {
+			view.ui.setWidget(LIVE_WIDGET, undefined);
+			void post({
+				customType: USER,
+				content: turn.user,
+				display: true,
+				details: { from: turn.from, times: sentLine(turn.at) },
+			});
+		},
+		progress: live,
+		finished: (turn) => {
+			view.ui.setWidget(LIVE_WIDGET, undefined);
+			void post({
+				customType: REPLY,
+				content: turn.text || "(no text)",
+				display: true,
+				details: { tools: turn.tools, times: doneLine(turn.at, Date.now()) },
+			});
+			for (const ref of turn.files ?? []) {
+				const began = Date.now();
+				void fetchFile(box.tg, box.key, ref)
+					.then((data) => {
+						const saved = saveUnique(DOWNLOADS, ref.name, data);
+						const took = duration(Date.now() - began);
+						view.ui.notify(`${name} sent ${ref.name}: saved to ${saved} (${took})`, "info");
+					})
+					.catch((error: Error) => view.ui.notify(`Could not fetch ${ref.name}: ${error.message}`, "error"));
+			}
+		},
+		trouble: (message) => view.ui.setStatus("remote", `remote: ${message}`),
+	};
+	const control = new RemoteController(box, deviceId, hostId, turnView);
+	setControlling({ control, sessionId: view.sessionManager.getSessionId(), name });
+	void control.run();
+	view.ui.setWidget(LIVE_WIDGET, [`Connecting to ${name}…`]);
+	const history = await control.ask("history");
+	view.ui.setWidget(LIVE_WIDGET, undefined);
+	if (history.s === 200 && history.b)
+		for (const entry of JSON.parse(history.b) as { role: string; text: string; at?: number }[]) {
+			if (since && (entry.at ?? 0) <= since) continue;
+			const times = entry.at ? clock(entry.at) : "";
+			await view.sendMessage(
+				entry.role === "user"
+					? { customType: USER, content: entry.text, display: true, details: { from: name, times } }
+					: { customType: REPLY, content: entry.text, display: true, details: { tools: [], times } },
+			);
+		}
+	control.showing = true;
+	view.ui.setStatus("remote", `controlling ${name}`);
+	view.ui.notify(`Controlling ${name}. Type as usual; /stop stops its turn; /remote to leave.`, "info");
 }
 
 /** The phone page (web/), published on GitHub Pages. */

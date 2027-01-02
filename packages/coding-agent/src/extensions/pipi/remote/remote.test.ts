@@ -4,10 +4,21 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RemoteController, type TurnView } from "./controller.ts";
 import { fetchFile, PIECE_MAX, safeName, sendFile } from "./files.ts";
-import { boardKey, doneLine, duration, emptyBoard, openBoard, sealBoard, sentLine, type Turn } from "./frame.ts";
+import {
+	boardKey,
+	doneLine,
+	duration,
+	emptyBoard,
+	openBoard,
+	randomId,
+	sealBoard,
+	sentLine,
+	type Turn,
+} from "./frame.ts";
 import { RemoteHost } from "./host.ts";
 import { Mailbox, Telegram } from "./mailbox.ts";
 import { readBeacon, saveBeacon } from "./phone.ts";
+import { chatRemote, setChatRemote } from "./store.ts";
 import { readTranscript } from "./transcript.ts";
 
 vi.mock("../web/secrets.ts", () => ({ seal: (v: string) => v, unseal: (v: string) => v }));
@@ -191,8 +202,8 @@ describe("remote control", () => {
 		const mailbox = () => new Mailbox(new Telegram("TOKEN", tg.impl), 1, boardKey("TOKEN"));
 		const w1 = fakeWindow();
 		const w2 = fakeWindow();
-		const h1 = new RemoteHost(w1.pi as never, w1.ctx as never, mailbox());
-		const h2 = new RemoteHost(w2.pi as never, w2.ctx as never, mailbox());
+		const h1 = new RemoteHost(randomId(), w1.pi as never, w1.ctx as never, mailbox());
+		const h2 = new RemoteHost(randomId(), w2.pi as never, w2.ctx as never, mailbox());
 		const out: Record<string, string[]> = { a: [], b: [] };
 		const view = (log: string[]): TurnView => ({
 			started: (turn) => log.push(`user ${turn.from}: ${turn.user}`),
@@ -312,8 +323,8 @@ describe("the phone (Telegram chat)", () => {
 		const mailbox = () => new Mailbox(new Telegram("TOKEN", tg.impl), 1, boardKey("TOKEN"));
 		const w1 = fakeWindow();
 		const w2 = fakeWindow();
-		const h1 = new RemoteHost(w1.pi as never, w1.ctx as never, mailbox());
-		const h2 = new RemoteHost(w2.pi as never, w2.ctx as never, mailbox());
+		const h1 = new RemoteHost(randomId(), w1.pi as never, w1.ctx as never, mailbox());
+		const h2 = new RemoteHost(randomId(), w2.pi as never, w2.ctx as never, mailbox());
 		let clock = Date.now();
 		const round = async () => {
 			clock += 1500;
@@ -418,7 +429,7 @@ describe("files", () => {
 		const tg = fakeTelegram();
 		const mailbox = () => new Mailbox(new Telegram("TOKEN", tg.impl), 1, boardKey("TOKEN"));
 		const w = fakeWindow();
-		const h = new RemoteHost(w.pi as never, w.ctx as never, mailbox());
+		const h = new RemoteHost(randomId(), w.pi as never, w.ctx as never, mailbox());
 		const turns: Turn[] = [];
 		const view: TurnView = {
 			started: () => {},
@@ -520,5 +531,23 @@ describe("files", () => {
 		expect(safeName("../../etc/passwd")).toBe("passwd");
 		expect(safeName("C:\\x\\a:b?.txt")).toBe("a_b_.txt");
 		expect(safeName("..")).toBe("file");
+	});
+});
+
+describe("settings per chat", () => {
+	it("each chat keeps its own setting, and a chat whose file is gone is forgotten", () => {
+		const a = path.join(home, "a.jsonl");
+		const b = path.join(home, "b.jsonl");
+		writeFileSync(a, "");
+		writeFileSync(b, "");
+		setChatRemote(a, { kind: "share", id: "board-a" });
+		setChatRemote(b, { kind: "control", host: "castle-id", name: "castle" });
+		expect(chatRemote(a)).toEqual({ kind: "share", id: "board-a" });
+		expect(chatRemote(b)).toEqual({ kind: "control", host: "castle-id", name: "castle" });
+		rmSync(a);
+		setChatRemote(b, undefined);
+		expect(chatRemote(a)).toBeUndefined();
+		expect(chatRemote(b)).toBeUndefined();
+		expect(chatRemote(undefined)).toBeUndefined();
 	});
 });

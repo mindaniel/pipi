@@ -1,4 +1,4 @@
-// /update: pull the pipi checkout, rebuild what changed, and ask for a restart.
+// /update: pull the pipi checkout, rebuild what changed, and restart into the new build (same chat).
 // /update pi: merge pi's newest release tag (remote `upstream`) into pipi, rebuild, and offer to push.
 
 import { spawn } from "node:child_process";
@@ -6,6 +6,7 @@ import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext } from "../../core/extensions/types.ts";
 import { forwardToRemote } from "./remote/control-state.ts";
+import { restartPipi } from "./restart.ts";
 
 /** Where progress goes: the window's notifications, or a remote request's answer. */
 export type Report = (text: string, level: "info" | "warning" | "error") => void;
@@ -37,10 +38,23 @@ export function registerUpdateCommand(pi: ExtensionAPI): void {
 				ctx.ui.notify("Could not find the pipi checkout this pipi runs from.", "error");
 				return;
 			}
-			if (args.trim().toLowerCase() === "pi") await updateFromPi(root, ctx);
-			else await updatePipi(root, (text, level) => ctx.ui.notify(text, level));
+			const updated =
+				args.trim().toLowerCase() === "pi"
+					? await updateFromPi(root, ctx)
+					: (await updatePipi(root, (text, level) => ctx.ui.notify(text, level))) === "updated";
+			if (updated) await restartWhenIdle(ctx);
 		},
 	});
+}
+
+/** Restarts into the new build once the running turn (if any) ended. */
+async function restartWhenIdle(ctx: ExtensionCommandContext): Promise<void> {
+	if (!ctx.isIdle()) {
+		ctx.ui.notify("pipi restarts into the new version when this turn ends.", "info");
+		await ctx.waitForIdle();
+	}
+	ctx.ui.notify("Restarting pipi…", "info");
+	restartPipi(ctx);
 }
 
 /** The pipi checkout this process runs from: the first parent of the entry script holding the build script. */
@@ -98,23 +112,24 @@ export async function updatePipi(root: string, report: Report): Promise<"updated
 	report(`Updated ${before.slice(0, 7)} -> ${after.slice(0, 7)}. Rebuilding...`, "info");
 	if (!(await build(root, onlyCodingAgent ? ["build", "packages/coding-agent"] : ["build:offline"], report)))
 		return "failed";
-	report("pipi updated. Quit and start pipi again to use the new version (pipi -c continues this chat).", "info");
+	report("pipi updated.", "info");
 	return "updated";
 }
 
-async function updateFromPi(root: string, ctx: ExtensionCommandContext): Promise<void> {
+/** Merges pi's newest release; true when a new build is ready for a restart. */
+async function updateFromPi(root: string, ctx: ExtensionCommandContext): Promise<boolean> {
 	if ((await git(root, ["status", "--porcelain", "--untracked-files=no"])).out) {
 		ctx.ui.notify(
 			"pipi has uncommitted changes. Commit or put them aside first, then run /update pi again.",
 			"warning",
 		);
-		return;
+		return false;
 	}
 	ctx.ui.notify("Checking pi's releases...", "info");
 	const fetched = await git(root, ["fetch", "upstream", "--tags", "--quiet"]);
 	if (!fetched.ok) {
 		ctx.ui.notify(`Could not fetch pi's releases:\n${fetched.out}`, "error");
-		return;
+		return false;
 	}
 	const newest = (await git(root, ["tag", "--list", "v*", "--sort=-v:refname"])).out
 		.split("\n")
@@ -122,21 +137,21 @@ async function updateFromPi(root: string, ctx: ExtensionCommandContext): Promise
 	const current = (await git(root, ["describe", "--tags", "--abbrev=0", "--match", "v*", "HEAD"])).out;
 	if (!newest || (await git(root, ["merge-base", "--is-ancestor", newest, "HEAD"])).ok) {
 		ctx.ui.notify(`pipi already has pi's newest release (${current || newest || "?"}).`, "info");
-		return;
+		return false;
 	}
 	const log = (await git(root, ["log", "--oneline", "--no-merges", `HEAD..${newest}`])).out.split("\n");
 	const ok = await ctx.ui.confirm(
 		`Merge pi ${newest} into pipi?`,
 		`pipi is on pi ${current || "?"}. ${newest} brings ${log.length} commit(s). pipi's own code is kept; it is rebuilt afterwards.`,
 	);
-	if (!ok) return;
+	if (!ok) return false;
 
 	const merge = await git(root, ["merge", "--no-edit", "-m", `Merge pi ${newest} into pipi`, newest]);
 	if (!merge.ok) {
 		const conflicts = (await git(root, ["diff", "--name-only", "--diff-filter=U"])).out.split("\n").filter(Boolean);
 		if (conflicts.length === 0) {
 			ctx.ui.notify(`The merge failed:\n${merge.out.slice(-1500)}`, "error");
-			return;
+			return false;
 		}
 		const unexpected = conflicts.filter((file) => !PATCHED_FILES.includes(file));
 		ctx.ui.notify(
@@ -151,11 +166,11 @@ async function updateFromPi(root: string, ctx: ExtensionCommandContext): Promise
 			].join("\n"),
 			"warning",
 		);
-		return;
+		return false;
 	}
 
 	const changed = (await git(root, ["diff", "--name-only", "ORIG_HEAD", "HEAD"])).out.split("\n");
-	if (!(await installIfNeeded(root, changed, (text, level) => ctx.ui.notify(text, level)))) return;
+	if (!(await installIfNeeded(root, changed, (text, level) => ctx.ui.notify(text, level)))) return false;
 	ctx.ui.notify("Refreshing the model list...", "info");
 	const models = await run(
 		process.execPath,
@@ -164,22 +179,22 @@ async function updateFromPi(root: string, ctx: ExtensionCommandContext): Promise
 	);
 	if (!models.ok) {
 		ctx.ui.notify(`Refreshing the model list failed:\n${models.out.slice(-1500)}`, "error");
-		return;
+		return false;
 	}
 	ctx.ui.notify(`Merged ${newest}. Rebuilding every package (about 30 s)...`, "info");
 	if (!(await build(root, ["build:offline"], (text, level) => ctx.ui.notify(text, level)))) {
 		ctx.ui.notify("To undo the merge: git reset --hard ORIG_HEAD (in the pipi folder).", "warning");
-		return;
+		return false;
 	}
 	const push = await ctx.ui.confirm(
 		`pipi now has pi ${newest}`,
-		"Push it to your GitHub repo? Quit and start pipi again to use it either way.",
+		"Push it to your GitHub repo? pipi restarts into it either way.",
 	);
 	if (push) {
 		const pushed = await git(root, ["push", "--quiet"]);
 		ctx.ui.notify(pushed.ok ? "Pushed." : `git push failed:\n${pushed.out}`, pushed.ok ? "info" : "error");
 	}
-	ctx.ui.notify(`Done. Restart pipi to use pi ${newest} (pipi -c continues this chat).`, "info");
+	return true;
 }
 
 /** Runs bun install when a package manifest or the lockfile changed; false when it failed. */

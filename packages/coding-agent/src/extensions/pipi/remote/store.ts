@@ -17,7 +17,12 @@ export interface RemoteFile {
 	botName?: string;
 	/** This PC's id when attached to a shared window. */
 	deviceId?: string;
+	/** What each chat (by its session file) had on when last used; opening the chat turns it on again. */
+	chats?: Record<string, ChatRemote>;
 }
+
+/** A chat's remote setting: shared under its board id, or controlling another PC's chat. */
+export type ChatRemote = { kind: "share"; id: string } | { kind: "control"; host: string; name: string };
 
 export interface Bot {
 	token: string;
@@ -53,6 +58,22 @@ export function saveBot(bot: Bot): void {
 export function loadBot(data = readRemote()): Bot | undefined {
 	if (!data.token || data.chatId === undefined) return undefined;
 	return { token: unseal(data.token), chatId: data.chatId, botName: data.botName ?? "" };
+}
+
+/** The remote setting kept for a chat's session file. */
+export function chatRemote(sessionFile: string | undefined): ChatRemote | undefined {
+	return sessionFile ? readRemote().chats?.[sessionFile] : undefined;
+}
+
+/** Keeps (or with undefined, forgets) a chat's remote setting; chats whose file is gone are dropped. */
+export function setChatRemote(sessionFile: string | undefined, value: ChatRemote | undefined): void {
+	if (!sessionFile) return;
+	const data = readRemote();
+	const chats: Record<string, ChatRemote> = {};
+	for (const [file, kept] of Object.entries(data.chats ?? {}))
+		if (file !== sessionFile && existsSync(file)) chats[file] = kept;
+	if (value) chats[sessionFile] = value;
+	writeRemote({ ...data, chats });
 }
 
 /** Action ids already run, with when; kept a day so a repeat is not run again, even after a restart. */
