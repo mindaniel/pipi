@@ -109,9 +109,10 @@ export function registerRemote(pi: ExtensionAPI): void {
 			}
 			return { action: "handled" };
 		}
-		host?.onInput(event.text);
+		host?.onInput(event.text, event.streamingBehavior !== undefined);
 		return { action: "continue" };
 	});
+	pi.on("message_start", async (event) => host?.onUserMessage(event.message));
 	pi.on("message_update", async (event) => host?.onMessageUpdate(event.message));
 	pi.on("message_end", async (event) => host?.onMessageEnd(event.message));
 	pi.on("tool_execution_start", async (event) => {

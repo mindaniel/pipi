@@ -116,6 +116,8 @@ export class RemoteHost {
 	private sweptAt = 0;
 	/** Who sent the prompts not yet seen by the input event, oldest first. */
 	private readonly senders: { name: string; text: string; at: Omit<Times, "start"> }[] = [];
+	/** Messages waiting in pi's queue behind the running turn, oldest first. */
+	private readonly queued: string[] = [];
 
 	constructor(id: string, pi: ExtensionAPI, ctx: ExtensionContext, mailbox: Mailbox, now: () => number = Date.now) {
 		this.id = id;
@@ -485,7 +487,25 @@ export class RemoteHost {
 
 	// Events of this window, forwarded by the extension.
 
-	onInput(text: string): void {
+	/**
+	 * A message typed or sent in. One sent while a turn runs waits in pi's queue: its turn starts only when the
+	 * model takes it (onUserMessage), else the running turn would vanish from the other sides' view.
+	 */
+	onInput(text: string, queued: boolean): void {
+		if (queued) this.queued.push(text);
+		else this.startTurn(text);
+	}
+
+	/** A user message entered the conversation: a queued one ends the running turn and starts its own. */
+	onUserMessage(message: { role?: string }): void {
+		if (message.role !== "user") return;
+		const text = this.queued.shift();
+		if (text === undefined) return;
+		this.finishTurn();
+		this.startTurn(text);
+	}
+
+	private startTurn(text: string): void {
 		const index = this.senders.findIndex((sender) => sender.text === text.trim());
 		const sender = index >= 0 ? this.senders.splice(index, 1)[0] : undefined;
 		const from = sender?.name ?? "here";
@@ -533,6 +553,12 @@ export class RemoteHost {
 	}
 
 	onAgentEnd(): void {
+		// Messages still queued when the run ends were not delivered (aborted): pi hands them back to the editor.
+		this.queued.length = 0;
+		this.finishTurn();
+	}
+
+	private finishTurn(): void {
 		const turn = this.live();
 		if (turn) {
 			turn.done = true;

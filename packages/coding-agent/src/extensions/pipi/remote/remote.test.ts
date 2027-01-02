@@ -252,7 +252,7 @@ describe("remote control", () => {
 		void a.ask("history");
 		void b.ask("history");
 		for (let i = 0; i < 4; i++) await round();
-		h1.onInput("hello there");
+		h1.onInput("hello there", false);
 		h1.onToolStart("bash", { command: "ls" });
 		h1.onMessageUpdate({ role: "assistant", content: [{ type: "text", text: "Hi" }] });
 		await round();
@@ -265,6 +265,30 @@ describe("remote control", () => {
 			expect(log).toContain("live Hi [bash ls]");
 			expect(log.at(-1)).toBe("reply Hi, done. [bash ls]");
 		}
+	});
+
+	it("a message sent while a turn runs waits: the running turn stays shown until the model takes it", async () => {
+		const { h1, a, out, round } = setup();
+		void a.ask("history");
+		for (let i = 0; i < 4; i++) await round();
+		h1.onInput("first", false);
+		h1.onToolStart("bash", { command: "slow" });
+		await round();
+		h1.onInput("second", true);
+		h1.onToolStart("bash", { command: "more" });
+		for (let i = 0; i < 4; i++) await round();
+		expect(out.a).not.toContain("user here: second");
+		expect(out.a).toContain("live  [bash slow,bash more]");
+		h1.onUserMessage({ role: "user" });
+		h1.onMessageEnd({ role: "assistant", content: [{ type: "text", text: "Second done." }] });
+		h1.onAgentEnd();
+		for (let i = 0; i < 4; i++) await round();
+		expect(out.a.filter((line) => line.startsWith("user") || line.startsWith("reply"))).toEqual([
+			"user here: first",
+			"reply  [bash slow,bash more]",
+			"user here: second",
+			"reply Second done. []",
+		]);
 	});
 
 	it("runs /update from a controlling PC in the shared window and answers with its outcome", async () => {
@@ -284,7 +308,7 @@ describe("remote control", () => {
 		const { tg, h1, a, out, round } = setup();
 		void a.ask("history");
 		for (let i = 0; i < 4; i++) await round();
-		h1.onInput("think hard");
+		h1.onInput("think hard", false);
 		await round();
 		const edits = () => tg.calls.filter((c) => c.startsWith("edit")).length;
 		const before = edits();
@@ -343,7 +367,7 @@ describe("the phone (Telegram chat)", () => {
 		for (let i = 0; i < 3; i++) await round();
 		expect(w1.sent).toEqual(["hello from the phone"]);
 		expect(w2.sent).toEqual([]);
-		h1.onInput("hello from the phone");
+		h1.onInput("hello from the phone", false);
 		h1.onMessageEnd({ role: "assistant", content: [{ type: "text", text: "Hi phone." }] });
 		h1.onAgentEnd();
 		await vi.waitFor(() =>
@@ -478,7 +502,7 @@ describe("files", () => {
 		const asked = pc.ask("prompt", "look", [ref], up);
 		for (let i = 0; i < 4; i++) await round();
 		await expect(asked).resolves.toMatchObject({ s: 200 });
-		h.onInput(w.sent[0]);
+		h.onInput(w.sent[0], false);
 		h.onMessageEnd({ role: "assistant", content: [{ type: "text", text: "Seen." }] });
 		h.onAgentEnd();
 		for (let i = 0; i < 4; i++) await round();
@@ -516,7 +540,7 @@ describe("files", () => {
 		// Over one piece: two messages.
 		const data = Buffer.alloc(PIECE_MAX + 1000, 7);
 		writeFileSync(file, data);
-		h.onInput("make the report");
+		h.onInput("make the report", false);
 		expect(await h.sendFile(file)).toMatch(/^Sent report\.bin/);
 		h.onAgentEnd();
 		for (let i = 0; i < 3; i++) await round();
@@ -532,7 +556,7 @@ describe("files", () => {
 		for (let i = 0; i < 2; i++) await round();
 		const file = path.join(home, "old.txt");
 		writeFileSync(file, "x");
-		h.onInput("make it");
+		h.onInput("make it", false);
 		await h.sendFile(file);
 		const sentAt = Date.now();
 		expect(await sweepSent(pc.box.tg, sentAt + FILE_KEEP_MS - 60_000)).toBe(0);
