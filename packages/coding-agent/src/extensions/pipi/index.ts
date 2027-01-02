@@ -1,6 +1,7 @@
 // pipi's built-in extension: browser-driven web-chat providers and the tools they need.
 
 import type { ExtensionAPI } from "../../core/extensions/types.ts";
+import { registerBackgroundBash } from "./background-bash.ts";
 import { registerCommandStats } from "./command-usage.ts";
 import { registerLlamaServer } from "./llama-server.ts";
 import { registerRemote } from "./remote/index.ts";
@@ -29,6 +30,7 @@ export default function pipiExtension(pi: ExtensionAPI): void {
 	registerTeam(pi);
 	registerRemote(pi);
 	registerCommandStats(pi);
+	registerBackgroundBash(pi);
 
 	const webProviderIds = new Set<string>();
 	for (const provider of WEB_PROVIDERS) {

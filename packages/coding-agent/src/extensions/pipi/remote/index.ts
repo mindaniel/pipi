@@ -26,6 +26,8 @@ import { readBeacon, saveBeacon } from "./phone.ts";
 import { type ChatRemote, chatRemote, loadBot, readRemote, saveBot, setChatRemote, writeRemote } from "./store.ts";
 
 const LIVE_WIDGET = "remote-live";
+/** Lines of the reply shown while it is written in the controlled chat. */
+const LIVE_LINES = 15;
 const QR_WIDGET = "remote-qr";
 const SEND_FILE = "send_file";
 /** Files the controlled chat sends land here. */
@@ -328,14 +330,16 @@ async function attach(
 	since: number,
 ): Promise<void> {
 	const live = (turn: Turn) => {
-		const lines = turn.text.split("\n").filter(Boolean).slice(-6);
+		// The reply so far, as the phone shows it; the last lines only, so the box stays above the editor.
+		const lines = turn.text.split("\n").filter(Boolean).slice(-LIVE_LINES);
+		const steps = turn.tools.length ? ` · ${turn.tools.length} step${turn.tools.length === 1 ? "" : "s"}` : "";
 		const doing =
 			turn.stage === "thinking"
 				? "is thinking…"
 				: turn.stage === "tool"
 					? `is running ${turn.tools.at(-1) ?? "a tool"}…`
 					: "is writing…";
-		view.ui.setWidget(LIVE_WIDGET, [`${name} ${doing}  (/stop stops it)`, ...lines]);
+		view.ui.setWidget(LIVE_WIDGET, [`${name} ${doing}${steps}  (/stop stops it)`, ...lines]);
 	};
 	// Sent after the view may be gone (left with /new): nothing to show it in then.
 	const post = (message: Parameters<typeof view.sendMessage>[0]) => view.sendMessage(message).catch(() => undefined);

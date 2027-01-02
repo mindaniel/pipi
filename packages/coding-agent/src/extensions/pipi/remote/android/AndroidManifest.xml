@@ -2,8 +2,8 @@
 <!-- pipi for Android: the phone page (remote/web) in a WebView that can download Telegram files. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
 	package="dev.pipi.remote"
-	android:versionCode="3"
-	android:versionName="1.2">
+	android:versionCode="4"
+	android:versionName="1.3">
 
 	<uses-sdk android:minSdkVersion="29" android:targetSdkVersion="35" />
 	<uses-permission android:name="android.permission.INTERNET" />
