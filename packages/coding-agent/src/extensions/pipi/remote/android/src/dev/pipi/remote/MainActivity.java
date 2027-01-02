@@ -153,23 +153,94 @@ public class MainActivity extends Activity {
 		}
 	}
 
+	/** A file being saved to Downloads, piece by piece: a large file never sits in memory whole. */
+	private static class Saving {
+		final String name;
+		final Uri target;
+		final OutputStream out;
+
+		Saving(String name, Uri target, OutputStream out) {
+			this.name = name;
+			this.target = target;
+			this.out = out;
+		}
+	}
+
+	private final Map<String, Saving> saving = new HashMap<>();
+	private int nextSave = 1;
+
 	/** window.PipiApp in the page. */
 	private class Bridge {
-		/** Saves a file the agent sent to Downloads. */
+		/** Starts saving a file the agent sent to Downloads; hidden there until finish. Returns its id, or "" on failure. */
 		@JavascriptInterface
-		public void save(String name, String base64, String mime) {
+		public synchronized String begin(String name, String mime) {
 			try {
 				ContentValues values = new ContentValues();
 				values.put(MediaStore.Downloads.DISPLAY_NAME, name);
 				values.put(MediaStore.Downloads.MIME_TYPE, mime);
+				values.put(MediaStore.Downloads.IS_PENDING, 1);
 				Uri target = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
-				try (OutputStream out = getContentResolver().openOutputStream(target)) {
-					out.write(Base64.decode(base64, Base64.DEFAULT));
-				}
-				toast("Saved " + name + " to Downloads");
+				String id = String.valueOf(nextSave++);
+				saving.put(id, new Saving(name, target, getContentResolver().openOutputStream(target)));
+				return id;
 			} catch (Exception error) {
 				toast("Could not save " + name + ": " + error.getMessage());
+				return "";
 			}
+		}
+
+		/** Writes the next piece (base64) of a file begun with begin. */
+		@JavascriptInterface
+		public synchronized boolean append(String id, String base64) {
+			Saving file = saving.get(id);
+			if (file == null) return false;
+			try {
+				file.out.write(Base64.decode(base64, Base64.DEFAULT));
+				return true;
+			} catch (Exception error) {
+				abort(id, error.getMessage());
+				return false;
+			}
+		}
+
+		/** Finishes a file: it shows in Downloads. An empty error instead drops it. */
+		@JavascriptInterface
+		public synchronized void finish(String id, String error) {
+			Saving file = saving.get(id);
+			if (file == null) return;
+			if (error != null && !error.isEmpty()) {
+				abort(id, error);
+				return;
+			}
+			saving.remove(id);
+			try {
+				file.out.close();
+				ContentValues values = new ContentValues();
+				values.put(MediaStore.Downloads.IS_PENDING, 0);
+				getContentResolver().update(file.target, values, null, null);
+				toast("Saved " + file.name + " to Downloads");
+			} catch (Exception failure) {
+				toast("Could not save " + file.name + ": " + failure.getMessage());
+			}
+		}
+
+		/** Saves a small file in one call (pages from before begin/append/finish). */
+		@JavascriptInterface
+		public void save(String name, String base64, String mime) {
+			String id = begin(name, mime);
+			if (!id.isEmpty() && append(id, base64)) finish(id, "");
+		}
+
+		private void abort(String id, String why) {
+			Saving file = saving.remove(id);
+			if (file == null) return;
+			try {
+				file.out.close();
+			} catch (Exception ignored) {
+				// Dropped below anyway.
+			}
+			getContentResolver().delete(file.target, null, null);
+			toast("Could not save " + file.name + ": " + why);
 		}
 	}
 

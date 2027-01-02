@@ -190,18 +190,46 @@ async function sendFile(file, progress) {
 	return { name: file.name, size: data.length, mime: file.type || "application/octet-stream", parts };
 }
 
-async function blobBase64(blob) {
-	const bytes = new Uint8Array(await blob.arrayBuffer());
+function base64(bytes) {
 	let s = "";
 	for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
 	return btoa(s);
 }
 
-/** Downloads and opens a file the agent sent. */
-async function fetchFile(ref) {
+/** Downloads and opens a file the agent sent; `each` gets every opened piece, with its number. */
+async function fetchPieces(ref, each) {
+	for (const [i, part] of ref.parts.entries()) await each(await open(await download(part.id), "f"), i + 1);
+}
+
+/** Downloads and opens a file the agent sent, whole. */
+async function fetchFile(ref, progress) {
 	const pieces = [];
-	for (const part of ref.parts) pieces.push(await open(await download(part.id), "f"));
+	await fetchPieces(ref, (piece, n) => {
+		pieces.push(piece);
+		progress(n);
+	});
 	return new Blob(pieces, { type: ref.mime });
+}
+
+/** The app saves to Downloads one piece at a time, so a file of any size fits in the phone's memory. */
+async function saveInApp(ref, progress) {
+	const app = window.PipiApp;
+	if (!app.begin) {
+		app.save(ref.name, base64(new Uint8Array(await (await fetchFile(ref, progress)).arrayBuffer())), ref.mime);
+		return;
+	}
+	const id = app.begin(ref.name, ref.mime);
+	if (!id) throw new Error("the app could not start saving");
+	try {
+		await fetchPieces(ref, (piece, n) => {
+			if (!app.append(id, base64(piece))) throw new Error("the app could not write it");
+			progress(n);
+		});
+	} catch (error) {
+		app.finish(id, error.message || "failed");
+		throw error;
+	}
+	app.finish(id, "");
 }
 
 /** The chat id a PC left in the bot's short description (remote/phone.ts). */
@@ -573,24 +601,28 @@ $("messages").addEventListener("click", async (event) => {
 	const ref = fileRefs.get(button.closest(".msg"))?.[Number(button.dataset.file)];
 	if (!ref) return;
 	const label = button.innerHTML;
+	const progress = (n) => {
+		button.textContent = `Downloading ${ref.name} (${n}/${ref.parts.length})…`;
+	};
 	button.textContent = `Downloading ${ref.name}…`;
 	const began = Date.now();
 	try {
-		const blob = await fetchFile(ref);
-		const took = duration(Date.now() - began);
-		if (IN_APP) window.PipiApp.save(ref.name, await blobBase64(blob), ref.mime);
-		const url = URL.createObjectURL(blob);
 		if (ref.mime.startsWith("image/")) {
+			const blob = await fetchFile(ref, progress);
+			if (IN_APP) window.PipiApp.save(ref.name, base64(new Uint8Array(await blob.arrayBuffer())), ref.mime);
 			const img = document.createElement("img");
-			img.src = url;
+			img.src = URL.createObjectURL(blob);
 			button.replaceWith(img);
-		} else button.innerHTML = `${label} <small>(${took})</small>`;
-		if (!IN_APP) {
+			return;
+		}
+		if (IN_APP) await saveInApp(ref, progress);
+		else {
 			const a = document.createElement("a");
-			a.href = url;
+			a.href = URL.createObjectURL(await fetchFile(ref, progress));
 			a.download = ref.name;
 			a.click();
 		}
+		button.innerHTML = `${label} <small>(${duration(Date.now() - began)})</small>`;
 	} catch (error) {
 		button.innerHTML = label;
 		setStatus(`Could not download ${ref.name}: ${error.message}`);
@@ -665,8 +697,14 @@ async function openChat(id) {
 			else addReply(historyReply(entry.text) + (times ? `<div class="times">${times}</div>` : ""));
 		}
 	}
-	control.showing = true;
 	const live = control.host();
+	// The chat's text comes from history, which has no files: the files of turns still on the board go below it.
+	for (const turn of live?.turns ?? []) {
+		if (!turn.done || !turn.files?.length) continue;
+		const el = addReply(`<div class="from">Files for “${esc(turn.user.slice(0, 80))}”</div>${filesHtml(turn.files)}`);
+		fileRefs.set(el, turn.files);
+	}
+	control.showing = true;
 	if (live) control.onHost(live);
 	$("chat").scrollTop = $("chat").scrollHeight;
 }
