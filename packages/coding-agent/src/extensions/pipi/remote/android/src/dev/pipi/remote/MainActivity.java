@@ -224,6 +224,20 @@ public class MainActivity extends Activity {
 			}
 		}
 
+		/**
+		 * Downloads a file the agent sent (its FileRef as JSON) in the background, with a progress notification;
+		 * it goes on with the screen off. Returns at once.
+		 */
+		@JavascriptInterface
+		public void fetch(String token, String ref) {
+			if (checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED)
+				runOnUiThread(() -> requestPermissions(new String[] { android.Manifest.permission.POST_NOTIFICATIONS }, 2));
+			Intent start = new Intent(MainActivity.this, DownloadService.class);
+			start.putExtra("token", token);
+			start.putExtra("ref", ref);
+			startForegroundService(start);
+		}
+
 		/** Saves a small file in one call (pages from before begin/append/finish). */
 		@JavascriptInterface
 		public void save(String name, String base64, String mime) {

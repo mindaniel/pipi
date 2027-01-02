@@ -615,6 +615,12 @@ $("messages").addEventListener("click", async (event) => {
 			button.replaceWith(img);
 			return;
 		}
+		if (window.PipiApp?.fetch) {
+			// The app downloads it in the background, with a notification; it goes on with the screen off.
+			window.PipiApp.fetch(store.token, JSON.stringify(ref));
+			button.innerHTML = `${label} <small>(downloading, see the notification)</small>`;
+			return;
+		}
 		if (IN_APP) await saveInApp(ref, progress);
 		else {
 			const a = document.createElement("a");

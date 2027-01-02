@@ -3,10 +3,11 @@
 // The board carries only the list of pieces (FileRef), so a file of any size fits.
 
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { FileRef } from "./frame.ts";
 import type { Telegram } from "./mailbox.ts";
+import { pipiDir } from "./store.ts";
 
 export const PIECE_MAX = 19 * 1024 * 1024;
 
@@ -60,6 +61,59 @@ export async function fetchFile(tg: Telegram, key: Buffer, ref: FileRef): Promis
 export async function dropFile(tg: Telegram, chatId: number, ref: FileRef): Promise<void> {
 	for (const part of ref.parts)
 		await tg.call("deleteMessage", { chat_id: chatId, message_id: part.m }).catch(() => undefined);
+}
+
+/**
+ * Sent files are deleted from the chat after a day, so it does not fill up. Telegram lets a bot delete its
+ * messages only for 48 hours, so a PC that stays off longer leaves its files there.
+ */
+export const FILE_KEEP_MS = 24 * 3600_000;
+const DELETE_LIMIT_MS = 48 * 3600_000;
+
+type Sent = { c: number; m: number; at: number };
+
+function sentFile(): string {
+	return path.join(pipiDir(), "remote-sent.json");
+}
+
+function readSent(): Sent[] {
+	try {
+		return JSON.parse(readFileSync(sentFile(), "utf8")) as Sent[];
+	} catch {
+		return [];
+	}
+}
+
+function writeSent(sent: Sent[]): void {
+	mkdirSync(path.dirname(sentFile()), { recursive: true });
+	writeFileSync(sentFile(), JSON.stringify(sent), "utf8");
+}
+
+/** Notes messages to delete later (sweepSent). */
+export function keepSent(chatId: number, messageIds: number[], now = Date.now()): void {
+	writeSent([...readSent(), ...messageIds.map((m) => ({ c: chatId, m, at: now }))]);
+}
+
+/** Deletes the noted messages older than FILE_KEEP_MS. Returns how many were deleted. */
+export async function sweepSent(tg: Telegram, now = Date.now()): Promise<number> {
+	const sent = readSent();
+	const due = sent.filter((s) => now - s.at >= FILE_KEEP_MS);
+	if (due.length === 0) return 0;
+	let deleted = 0;
+	const kept: Sent[] = [];
+	for (const s of due) {
+		const ok = await tg.call("deleteMessage", { chat_id: s.c, message_id: s.m }).then(
+			() => true,
+			() => false,
+		);
+		if (ok) deleted++;
+		// Failed but still in time: tried again next sweep.
+		else if (now - s.at < DELETE_LIMIT_MS) kept.push(s);
+	}
+	// Read again: another window may have noted messages meanwhile.
+	const dueIds = new Set(due.map((s) => `${s.c}:${s.m}`));
+	writeSent([...readSent().filter((s) => !dueIds.has(`${s.c}:${s.m}`)), ...kept]);
+	return deleted;
 }
 
 /** A name safe to save under: no folders, no characters Windows refuses. */

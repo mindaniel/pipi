@@ -12,7 +12,7 @@ import type { ImageContent } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "../../../core/extensions/types.ts";
 import { isRestarting, restartPipi } from "../restart.ts";
 import { findCheckout, updatePipi } from "../update.ts";
-import { dropFile, fetchFile, mimeOf, saveUnique, sendFile } from "./files.ts";
+import { dropFile, fetchFile, keepSent, mimeOf, saveUnique, sendFile, sweepSent } from "./files.ts";
 import {
 	type Board,
 	doneLine,
@@ -55,6 +55,8 @@ const IMAGE_MAX = 5 * 1024 * 1024;
 const SEND_MAX = 200 * 1024 * 1024;
 /** Telegram takes documents up to 50 MB from a bot. */
 const TELEGRAM_DOC_MAX = 50 * 1024 * 1024;
+/** Sent files older than a day are deleted from the chat (files.ts sweepSent), checked this often. */
+const SWEEP_EVERY_MS = 3600_000;
 
 export function sizeText(bytes: number): string {
 	if (bytes < 1024) return `${bytes} B`;
@@ -111,6 +113,7 @@ export class RemoteHost {
 	private phoneDirty = false;
 	private phoneActiveAt = 0;
 	private typingAt = 0;
+	private sweptAt = 0;
 	/** Who sent the prompts not yet seen by the input event, oldest first. */
 	private readonly senders: { name: string; text: string; at: Omit<Times, "start"> }[] = [];
 
@@ -166,6 +169,10 @@ export class RemoteHost {
 				for (const request of device.reqs.slice(0, 20)) this.onRequest(deviceId, device.name, request);
 		this.results = this.results.filter((r) => now - r.at < KEEP_RESULTS_MS);
 		await this.phoneRound(board, now);
+		if (now - this.sweptAt >= SWEEP_EVERY_MS) {
+			this.sweptAt = now;
+			void sweepSent(this.mailbox.tg, now).catch(() => undefined);
+		}
 		const mine = board.hosts[this.id];
 		const lost = !mine || mine.v !== this.v;
 		const streaming = this.dirty && this.watchers(board) > 0;
@@ -410,6 +417,10 @@ export class RemoteHost {
 		const name = path.basename(file);
 		const mime = mimeOf(name);
 		const ref = await sendFile(tg, chatId, key, { name, mime, data });
+		keepSent(
+			chatId,
+			ref.parts.map((part) => part.m),
+		);
 		const turn = this.turns.at(-1);
 		if (turn) {
 			turn.files = [...(turn.files ?? []), ref];
@@ -423,7 +434,8 @@ export class RemoteHost {
 			const form = new FormData();
 			form.set("chat_id", String(chatId));
 			form.set("document", new Blob([new Uint8Array(data)]), name);
-			await tg.call("sendDocument", form).catch(() => undefined);
+			const plain = await tg.call<{ message_id: number }>("sendDocument", form).catch(() => undefined);
+			if (plain) keepSent(chatId, [plain.message_id]);
 		}
 		return `Sent ${name} (${sizeText(data.length)}).`;
 	}

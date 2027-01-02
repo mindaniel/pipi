@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RemoteController, type TurnView } from "./controller.ts";
-import { fetchFile, PIECE_MAX, safeName, sendFile } from "./files.ts";
+import { FILE_KEEP_MS, fetchFile, PIECE_MAX, safeName, sendFile, sweepSent } from "./files.ts";
 import {
 	boardKey,
 	doneLine,
@@ -525,6 +525,21 @@ describe("files", () => {
 		// What the chat holds is sealed, not the file.
 		expect([...tg.files.values()].some((stored) => stored.subarray(0, 64).equals(data.subarray(0, 64)))).toBe(false);
 		expect((await fetchFile(pc.box.tg, pc.box.key, ref as never)).equals(data)).toBe(true);
+	});
+
+	it("sent files are deleted from the chat after a day, not before", async () => {
+		const { tg, h, pc, round } = setup();
+		for (let i = 0; i < 2; i++) await round();
+		const file = path.join(home, "old.txt");
+		writeFileSync(file, "x");
+		h.onInput("make it");
+		await h.sendFile(file);
+		const sentAt = Date.now();
+		expect(await sweepSent(pc.box.tg, sentAt + FILE_KEEP_MS - 60_000)).toBe(0);
+		expect(await sweepSent(pc.box.tg, sentAt + FILE_KEEP_MS + 60_000)).toBe(1);
+		expect(tg.deleted).toHaveLength(1);
+		// Already done: nothing left to delete.
+		expect(await sweepSent(pc.box.tg, sentAt + FILE_KEEP_MS + 120_000)).toBe(0);
 	});
 
 	it("saves under a plain name only", () => {
